@@ -229,11 +229,20 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 
 // opsListenError rebuilds a failed ListenOps from what this package holds and
 // never from the library's text, which quotes a capped copy of the address no
-// redaction can match whole; a miswired setting can hold a credential. ListenOps
-// refuses ALLOWED_HOSTS before it binds, so that case is read from hosts. A
-// bind keeps only the standard library's fixed reason: a DNSError's or an
-// AddrError's Err (never its Name or Addr, which hold the address), an errno,
-// or the context's error and the cause it was cancelled with.
+// redaction can match whole; a miswired setting can hold a credential. A bind
+// keeps only the standard library's reason, which holds no part of the
+// address: a DNSError's or an AddrError's Err, never its Name or Addr, which
+// hold the address; an errno; or the context's error and the cause it was
+// cancelled with.
+//
+// Precedence, when one failure carries more than one of these: ALLOWED_HOSTS
+// first, since ListenOps refuses it before it binds; then a DNSError's reason,
+// then an AddrError's (a tie-break only: an address that does not parse is
+// never looked up); then an errno; then the context. A specific reason from
+// the standard library is the most specific true statement about the failure
+// and the most useful to an operator, and the context is only a fallback for a
+// bind nothing more specific explains. TestOpsListenErrorPrecedence pins every
+// pair of arms.
 func opsListenError(ctx context.Context, hosts []string, err error) error {
 	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
 		return allowedHostsError(invalid)
@@ -245,10 +254,13 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 		switch ae.Err {
 		case noSuitableAddress:
 			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", ae.Err)
-		case missingPort, tooManyColons, invalidPort:
+		case missingPort, tooManyColons, missingBracket, unexpectedOpenBracket, unexpectedCloseBracket, invalidPort:
 			return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
 		}
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %s", ae.Err)
+	}
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
@@ -256,24 +268,28 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 		}
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
 	}
-	if errno, ok := errors.AsType[syscall.Errno](err); ok {
-		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
-	}
 	return errors.New("METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify")
 }
 
 // noSuitableAddress is the AddrError reason net gives a well-formed host:port
 // whose host resolves to no address it can bind, such as a .onion name.
-// Source: go1.27.4 net/net.go errNoSuitableAddress, returned by filterAddrList in net/ipsock.go.
+// Source: go1.27.4 net/net.go:438 errNoSuitableAddress, returned by
+// filterAddrList at net/ipsock.go:141.
 const noSuitableAddress = "no suitable address found"
 
-// The AddrError reasons that get the host:port hint; any other reason is
-// given without it. Source: go1.27.4 net/ipsock.go:167-168 (SplitHostPort's
-// missingPort and tooManyColons) and net/lookup.go:431 (a port outside 0-65535).
+// The AddrError reasons for a value not in host:port form, which get the
+// host:port hint; any other AddrError reason is given without it. Source,
+// go1.27.4: every reason net.SplitHostPort gives (net/ipsock.go:167-168,
+// 185, 210 and 213) and the one LookupPort gives a numeric port outside
+// 0-65535 (net/lookup.go:431). TestHostPortReasonsAreTheStandardLibrarys
+// checks the set against the real functions.
 const (
-	missingPort   = "missing port in address"
-	tooManyColons = "too many colons in address"
-	invalidPort   = "invalid port"
+	missingPort            = "missing port in address"
+	tooManyColons          = "too many colons in address"
+	missingBracket         = "missing ']' in address"
+	unexpectedOpenBracket  = "unexpected '[' in address"
+	unexpectedCloseBracket = "unexpected ']' in address"
+	invalidPort            = "invalid port"
 )
 
 // allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their

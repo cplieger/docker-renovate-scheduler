@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -225,9 +227,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 		{name: "malformed", addr: "not-a-port", value: "not-a-port", reason: "missing port in address", hint: true},
 		{name: "canary", addr: logCanary, value: logCanary, reason: "missing port in address", hint: true},
 		{name: "invalid port", addr: ":99999", value: "99999", reason: "invalid port", hint: true},
-		// A reason outside the three the hint names keeps its reason and
-		// gets no host:port hint.
-		{name: "unclosed bracket", addr: "[" + logCanary + ":9470", value: logCanary, reason: "missing ']' in address"},
+		// Every reason net.SplitHostPort gives is about host:port form, the
+		// bracket ones included, so each gets the hint.
+		{name: "unclosed bracket", addr: "[" + logCanary + ":9470", value: logCanary, reason: "missing ']' in address", hint: true},
 		{name: "unknown port", addr: "127.0.0.1:" + logCanary, value: logCanary, reason: "unknown port"},
 		// .invalid never resolves (RFC 6761), and the operator already gave
 		// host:port, so the record gives the reason and no host:port hint.
@@ -273,8 +275,14 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 }
 
 // TestServeOpsCancelledBindNamesTheSettingOnly: a bind still retrying a taken
-// port when its context ends reports the context's error and cause without the
-// address, whether the context timed out or was cancelled with a cause.
+// port when its context ends reports the context's error and cause, or the
+// errno, without the address, whether the context timed out or was cancelled
+// with a cause. Which of the two it reports is a race inside httpserver's
+// retry loop (listenaddrs.go:52-65 at v2.0.0-dev.16): if ctx ends during the
+// wait, the error carries the cause, which reaches the context arm; if the
+// retry timer is picked first, the next bind sees the ended ctx and returns
+// the errno, which outranks the context. Both are correct, so the test accepts
+// either and TestOpsListenErrorPrecedence pins each arm without timing.
 func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -308,9 +316,12 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 			if msg := err.Error(); strings.Contains(msg, addr) || !strings.Contains(msg, "METRICS_LISTEN_ADDR") {
 				t.Errorf("serveOps error = %q, want METRICS_LISTEN_ADDR without %s", msg, addr)
 			}
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return
+			}
 			for _, want := range tc.want {
 				if !errors.Is(err, want) {
-					t.Errorf("serveOps error = %q, want it to wrap %v", err, want)
+					t.Errorf("serveOps error = %q, want it to wrap %v, or the errno", err, want)
 				}
 			}
 		})
@@ -373,6 +384,11 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 			ctx:  ended,
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: logCanary}},
 		},
+		{
+			name: "stray closing bracket", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: unexpected ']' in address; give host:port, such as :9470",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "unexpected ']' in address", Addr: logCanary + "]:9470"}},
+		},
 		// An AddrError reason that is not about host:port form gets no
 		// host:port hint.
 		{
@@ -410,6 +426,129 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 				t.Errorf("opsListenError = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestOpsListenErrorPrecedence pins opsListenError's arm order as a rule: for
+// every pair of arms, a failure carrying both is reported by the higher one.
+// arms is that order, highest first, written once; a reordered arm turns a
+// pair red. Every case also asserts the value is absent and the setting named.
+func TestOpsListenErrorPrecedence(t *testing.T) {
+	t.Parallel()
+	shuttingDown := errors.New("shutting down")
+	cancelled, cancel := context.WithCancelCause(t.Context())
+	cancel(shuttingDown)
+	type arm struct {
+		name, setting, want string
+		ended               bool
+		hosts               []string
+		err                 error
+	}
+	arms := []arm{
+		{
+			name: "ALLOWED_HOSTS", setting: "ALLOWED_HOSTS",
+			want:  "ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix",
+			hosts: []string{"https://" + patCanary},
+			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1"),
+		},
+		{
+			name: "DNSError", setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: cannot resolve the address: no such host",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: patCanary, IsNotFound: true}},
+		},
+		{
+			name: "AddrError", setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: missing port in address; give host:port, such as :9470",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: patCanary}},
+		},
+		{
+			name: "errno", setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: cannot listen on the address: address already in use",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRINUSE}},
+		},
+		{
+			// The shape httpserver returns when ctx ends during its retry wait:
+			// the cause, wrapped in text quoting the address.
+			name: "context", setting: "METRICS_LISTEN_ADDR", ended: true,
+			want: "METRICS_LISTEN_ADDR: cannot listen on the address: context canceled: shutting down",
+			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", patCanary, shuttingDown),
+		},
+	}
+	check := func(t *testing.T, ended bool, hosts []string, err error, setting, want string) {
+		t.Helper()
+		ctx := t.Context()
+		if ended {
+			ctx = cancelled
+		}
+		got := opsListenError(ctx, hosts, err).Error()
+		if carriesPart(got, patCanary) {
+			t.Errorf("opsListenError = %q, carries part of the operator value", got)
+		}
+		if !strings.Contains(got, setting) {
+			t.Errorf("opsListenError = %q, does not name %s", got, setting)
+		}
+		if got != want {
+			t.Errorf("opsListenError = %q, want %q", got, want)
+		}
+	}
+	for _, a := range arms {
+		t.Run(a.name+" alone", func(t *testing.T) {
+			t.Parallel()
+			check(t, a.ended, a.hosts, a.err, a.setting, a.want)
+		})
+	}
+	for i, hi := range arms {
+		for _, lo := range arms[i+1:] {
+			t.Run(hi.name+" over "+lo.name, func(t *testing.T) {
+				t.Parallel()
+				check(t, hi.ended || lo.ended, append(slices.Clone(hi.hosts), lo.hosts...), errors.Join(hi.err, lo.err), hi.setting, hi.want)
+			})
+		}
+	}
+}
+
+// TestHostPortReasonsAreTheStandardLibrarys checks the reasons
+// opsListenError matches against the real net functions, so a Go release that
+// renames, adds or drops one is a red test. Every string of up to five bytes
+// over the characters SplitHostPort branches on reaches every branch it has,
+// and the reasons it gives must be exactly the five form reasons.
+func TestHostPortReasonsAreTheStandardLibrarys(t *testing.T) {
+	t.Parallel()
+	got := map[string]bool{}
+	inputs := []string{""}
+	for range 5 {
+		var next []string
+		for _, s := range inputs {
+			for _, c := range []string{"a", ":", "[", "]"} {
+				next = append(next, s+c)
+			}
+		}
+		for _, s := range next {
+			if _, _, err := net.SplitHostPort(s); err != nil {
+				ae, ok := errors.AsType[*net.AddrError](err)
+				if !ok {
+					t.Fatalf("SplitHostPort(%q) = %T %v, want an AddrError", s, err, err)
+				}
+				got[ae.Err] = true
+			}
+		}
+		inputs = next
+	}
+	want := map[string]bool{missingPort: true, tooManyColons: true, missingBracket: true, unexpectedOpenBracket: true, unexpectedCloseBracket: true}
+	if !maps.Equal(got, want) {
+		t.Errorf("SplitHostPort reasons = %v, want %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+	}
+	for _, tc := range []struct {
+		name, want string
+		call       func() error
+	}{
+		{name: "LookupPort out of range", want: invalidPort, call: func() error { _, err := net.LookupPort("tcp", "99999"); return err }},
+		{name: "IPv6 host for tcp4", want: noSuitableAddress, call: func() error { _, err := net.ResolveTCPAddr("tcp4", "[::1]:9470"); return err }},
+	} {
+		ae, ok := errors.AsType[*net.AddrError](tc.call())
+		if !ok || ae.Err != tc.want {
+			t.Errorf("%s: AddrError reason = %v, want %q", tc.name, ae, tc.want)
+		}
 	}
 }
 
