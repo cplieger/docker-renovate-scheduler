@@ -40,7 +40,7 @@ func setupLogger() {
 	level, recognized := slogx.ParseLevel(raw, slog.LevelInfo)
 	slogx.Setup(slogx.Options{Level: level})
 	if !recognized {
-		slog.Warn("unrecognized LOG_LEVEL, using default", "value", raw, "default", "info")
+		slog.Warn("unrecognized LOG_LEVEL, using default", "default", "info")
 	}
 }
 
@@ -88,13 +88,21 @@ func baseDirForEnv(env []string) string {
 
 func loadInterval() (interval time.Duration, scheduleEnabled bool) {
 	s := scheduler.ParseInterval(os.Getenv("RUN_INTERVAL"), defaultInterval,
-		scheduler.WithName("RUN_INTERVAL"))
+		scheduler.WithName("RUN_INTERVAL"), scheduler.WithRedactedValue(true))
 	return s.Interval, s.Mode == scheduler.ModeBuiltin
 }
 
 func loadRunTimeout() time.Duration {
-	d := envx.Duration("RUN_TIMEOUT", defaultRunTimeout)
-	if d <= 0 {
+	d, ok, err := envx.DurationStrict("RUN_TIMEOUT")
+	switch {
+	case err != nil:
+		// envx quotes a malformed value in its error and in envx.Duration's
+		// warning; a miswired RUN_TIMEOUT can hold a credential.
+		slog.Warn("cannot parse RUN_TIMEOUT, using default", "default", defaultRunTimeout)
+		return defaultRunTimeout
+	case !ok:
+		return defaultRunTimeout
+	case d <= 0:
 		slog.Warn("RUN_TIMEOUT must be positive, using default",
 			"value", d.String(), "default", defaultRunTimeout)
 		return defaultRunTimeout

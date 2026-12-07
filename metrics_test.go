@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/measure/v2"
 	"github.com/cplieger/go/scheduler/v2"
 	"github.com/cplieger/go/scheduler/v2/trigger"
@@ -207,14 +208,14 @@ func TestDaemonServesMetricsOnATrimmedAddress(t *testing.T) {
 
 // TestDaemonRefusesAMetricsAddressItCannotBind: a malformed or taken address
 // stops the daemon before it serves anything, with one error naming
-// METRICS_LISTEN_ADDR. Not parallel: it swaps slog.Default.
+// METRICS_LISTEN_ADDR and never its value. Not parallel: it swaps slog.Default.
 func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = taken.Close() })
-	for name, addr := range map[string]string{"malformed": "not-a-port", "taken": taken.Addr().String()} {
+	for name, addr := range map[string]string{"malformed": "not-a-port", "canary": logCanary, "taken": taken.Addr().String()} {
 		t.Run(name, func(t *testing.T) {
 			daemonEnv(t, addr)
 			read := logLines(t)
@@ -225,8 +226,14 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 			}
 			var naming int
 			for _, l := range read() {
-				if strings.Contains(l, "level=ERROR") && strings.Contains(l, `msg="cannot start the ops listener"`) {
+				if strings.Contains(l, addr) {
+					t.Errorf("log line carries the METRICS_LISTEN_ADDR value: %s", l)
+				}
+				if strings.Contains(l, "level=ERROR") && strings.Contains(l, `msg="cannot start the ops listener"`) && strings.Contains(l, "METRICS_LISTEN_ADDR") {
 					naming++
+					if name == "taken" && !strings.Contains(l, "address already in use") {
+						t.Errorf("the refusal dropped its cause: %s", l)
+					}
 				}
 				if strings.Contains(l, `msg="container started"`) {
 					t.Errorf("the daemon started before the bind failed: %s", l)
@@ -239,6 +246,26 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 				t.Errorf("health marker after a refused start: stat err = %v, want not-exist (unhealthy)", err)
 			}
 		})
+	}
+}
+
+// TestServeOpsCancelledBindNamesTheSettingOnly: a bind still retrying a taken
+// port when its context ends reports the cause without the address.
+func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taken.Close() })
+	addr := taken.Addr().String()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err = serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
+	if err == nil {
+		t.Fatal("serveOps on a taken port = nil, want an error")
+	}
+	if msg := err.Error(); strings.Contains(msg, addr) || !strings.Contains(msg, "METRICS_LISTEN_ADDR") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("serveOps error = %q, want METRICS_LISTEN_ADDR and the deadline, without %s", msg, addr)
 	}
 }
 

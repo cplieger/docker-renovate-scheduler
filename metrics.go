@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"syscall"
 	"time"
 
 	"github.com/cplieger/go/httpserver/v2"
@@ -201,7 +204,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, err
+		return nil, opsListenError(err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -220,4 +223,23 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		cancel()
 		<-done
 	}, nil
+}
+
+// opsListenError keeps a bind failure's cause and drops the address, which
+// httpserver quotes into the error: a miswired METRICS_LISTEN_ADDR can hold a
+// credential. Any other error, an ALLOWED_HOSTS refusal naming entries by
+// position, passes unchanged.
+func opsListenError(err error) error {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
+	}
+	for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
+		}
+	}
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return errors.New("METRICS_LISTEN_ADDR: not an address the container can listen on; give host:port, such as :9470")
+	}
+	return err
 }

@@ -64,8 +64,8 @@ These lines are for reading a run by hand. No alert rule reads them.
 | Message | Level | Fields worth reading |
 | --- | --- | --- |
 | `container started` | INFO | `mode`, `interval`, `timeout`, `base_dir`, `startup_run` |
-| `metrics listener started` | INFO | `address` |
-| `metrics listener stopped` | ERROR | `address`, `error`. `/metrics` and `/healthz` stop answering, while the scheduler keeps running |
+| `ops listener started` | INFO | `address` |
+| `ops listener stopped` | ERROR | `address`, `error`. `/metrics` and `/healthz` stop answering, while the scheduler keeps running |
 | `github auth mode` | INFO | `mode` (`app` or `token`), and `app_id` and `installation_id` for an App |
 | `run timeout capped to the installation token's life` | INFO | `trigger`, `run_timeout`, `effective`. App mode only, before a run whose token expires before `RUN_TIMEOUT` would |
 | `github app configuration invalid` | ERROR | `error`, `hint`. The container stops |
@@ -85,7 +85,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `renovate runs recovered` | INFO | `trigger`, `scope`, `failing_for`. The first good run after repository errors or token outages |
 | `renovate run timed out` | ERROR | `trigger`, `duration_ms`, `timeout` |
 | `base directory preflight failed` | ERROR | `path`, `error`, `hint` |
-| `cannot start the ops listener` | ERROR | `value`, `error`. The container stops |
+| `cannot start the ops listener` | ERROR | `error`. The container stops |
 | `halting run admission: renovate run process group survived the kill sweep` | ERROR | `trigger` |
 | `trigger request rejected` | WARN | `repos`, `reason` |
 | `run cancelled by shutdown` | WARN | `stage`, `trigger`, `repos` |
