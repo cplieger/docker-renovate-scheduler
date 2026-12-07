@@ -261,6 +261,7 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 
 // noSuitableAddress is the AddrError reason net gives a well-formed host:port
 // whose host resolves to no address it can bind, such as a .onion name.
+// Source: go1.27.4 net/net.go errNoSuitableAddress, returned by filterAddrList in net/ipsock.go.
 const noSuitableAddress = "no suitable address found"
 
 // allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their

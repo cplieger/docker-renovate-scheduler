@@ -231,9 +231,6 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 		// The resolver's own reason depends on the runner's DNS, so the case
 		// asserts the fixed text the lookup arm writes.
 		{name: "unresolvable host", addr: logCanary + ".invalid:9470", value: logCanary, reason: "cannot resolve the address"},
-		// A .onion host is well formed but never resolves to a bindable
-		// address, so it gets the reason and no host:port hint.
-		{name: "no suitable address", addr: logCanary + ".onion:9470", value: logCanary, reason: "cannot resolve the address: no suitable address found"},
 		{name: "taken", addr: taken.Addr().String(), value: taken.Addr().String(), reason: "address already in use"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -317,9 +314,8 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	}
 }
 
-// patCanary is shaped like a fine-grained GitHub token, 93 bytes, so it is
-// longer than the 64 bytes httpserver keeps of a value it quotes.
-const patCanary = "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V4"
+// patCanary is longer than the 64 bytes httpserver keeps of a value it quotes.
+const patCanary = "drs-canary-11DRSCANARY0aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4"
 
 // carriesPart reports whether text holds any 8 bytes of secret in a row, so a
 // capped or partly rewritten copy counts as well as the whole value.
@@ -358,6 +354,14 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 		{name: "over the 64-byte value bound", secret: patCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(patCanary + ":9470")},
 		{name: "interior control byte", secret: patCanary[:20], setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library("host\x01" + patCanary[:20] + ":9470")},
 		{name: "short clean address", secret: logCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(logCanary + ":9470")},
+		// A well-formed host:port whose host has no bindable address. Built by
+		// hand because the resolver decides whether a lookup reaches this
+		// branch, so the reason is given without the host:port hint.
+		{
+			name: "no suitable address", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: cannot resolve the address: no suitable address found",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "no suitable address found", Addr: logCanary + ".onion"}},
+		},
 		{
 			name: "ALLOWED_HOSTS entries", secret: patCanary, setting: "ALLOWED_HOSTS",
 			want:  "ALLOWED_HOSTS: no Host can match entries 1, 4" + hostsReason,
