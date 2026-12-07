@@ -206,33 +206,50 @@ func TestDaemonServesMetricsOnATrimmedAddress(t *testing.T) {
 	}
 }
 
-// TestDaemonRefusesAMetricsAddressItCannotBind: a malformed or taken address
-// stops the daemon before it serves anything, with one error naming
-// METRICS_LISTEN_ADDR and never its value. Not parallel: it swaps slog.Default.
+// TestDaemonRefusesAMetricsAddressItCannotBind: a malformed, unresolvable or
+// taken address stops the daemon before it serves anything, with one error
+// naming METRICS_LISTEN_ADDR and the reason the bind failed, never the value.
+// Not parallel: it swaps slog.Default.
 func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = taken.Close() })
-	for name, addr := range map[string]string{"malformed": "not-a-port", "canary": logCanary, "taken": taken.Addr().String()} {
-		t.Run(name, func(t *testing.T) {
-			daemonEnv(t, addr)
+	const hint = "give host:port"
+	for _, tc := range []struct {
+		name, addr, value, reason string
+		hint                      bool
+	}{
+		{name: "malformed", addr: "not-a-port", value: "not-a-port", reason: "missing port in address", hint: true},
+		{name: "canary", addr: logCanary, value: logCanary, reason: "missing port in address", hint: true},
+		{name: "invalid port", addr: ":99999", value: "99999", reason: "invalid port", hint: true},
+		{name: "unknown port", addr: "127.0.0.1:" + logCanary, value: logCanary, reason: "unknown port"},
+		// .invalid never resolves (RFC 6761), and the operator already gave
+		// host:port, so the record gives the reason and no host:port hint.
+		{name: "unresolvable host", addr: logCanary + ".invalid:9470", value: logCanary, reason: "no such host"},
+		{name: "taken", addr: taken.Addr().String(), value: taken.Addr().String(), reason: "address already in use"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			daemonEnv(t, tc.addr)
 			read := logLines(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			if err := runDaemon(ctx, testSocketPath(t), recordingRunner("true", nil)); err == nil {
-				t.Fatalf("runDaemon with METRICS_LISTEN_ADDR=%q returned nil, want an error", addr)
+				t.Fatalf("runDaemon with METRICS_LISTEN_ADDR=%q returned nil, want an error", tc.addr)
 			}
 			var naming int
 			for _, l := range read() {
-				if strings.Contains(l, addr) {
+				if strings.Contains(l, tc.addr) || strings.Contains(l, tc.value) {
 					t.Errorf("log line carries the METRICS_LISTEN_ADDR value: %s", l)
 				}
 				if strings.Contains(l, "level=ERROR") && strings.Contains(l, `msg="cannot start the ops listener"`) && strings.Contains(l, "METRICS_LISTEN_ADDR") {
 					naming++
-					if name == "taken" && !strings.Contains(l, "address already in use") {
-						t.Errorf("the refusal dropped its cause: %s", l)
+					if !strings.Contains(l, tc.reason) {
+						t.Errorf("the refusal dropped its cause %q: %s", tc.reason, l)
+					}
+					if strings.Contains(l, hint) != tc.hint {
+						t.Errorf("the refusal's %q hint present = %v, want %v: %s", hint, !tc.hint, tc.hint, l)
 					}
 				}
 				if strings.Contains(l, `msg="container started"`) {
@@ -250,7 +267,8 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 }
 
 // TestServeOpsCancelledBindNamesTheSettingOnly: a bind still retrying a taken
-// port when its context ends reports the cause without the address.
+// port when its context ends reports the context's error and cause without the
+// address, whether the context timed out or was cancelled with a cause.
 func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -258,14 +276,38 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = taken.Close() })
 	addr := taken.Addr().String()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	_, err = serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
-	if err == nil {
-		t.Fatal("serveOps on a taken port = nil, want an error")
-	}
-	if msg := err.Error(); strings.Contains(msg, addr) || !strings.Contains(msg, "METRICS_LISTEN_ADDR") || !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("serveOps error = %q, want METRICS_LISTEN_ADDR and the deadline, without %s", msg, addr)
+	shuttingDown := errors.New("shutting down")
+	for _, tc := range []struct {
+		name string
+		ctx  func(t *testing.T) context.Context
+		want []error
+	}{
+		{name: "deadline", ctx: func(t *testing.T) context.Context {
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			t.Cleanup(cancel)
+			return ctx
+		}, want: []error{context.DeadlineExceeded}},
+		{name: "cancel cause", ctx: func(t *testing.T) context.Context {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			timer := time.AfterFunc(300*time.Millisecond, func() { cancel(shuttingDown) })
+			t.Cleanup(func() { timer.Stop(); cancel(nil) })
+			return ctx
+		}, want: []error{context.Canceled, shuttingDown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := serveOps(tc.ctx(t), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
+			if err == nil {
+				t.Fatal("serveOps on a taken port = nil, want an error")
+			}
+			if msg := err.Error(); strings.Contains(msg, addr) || !strings.Contains(msg, "METRICS_LISTEN_ADDR") {
+				t.Errorf("serveOps error = %q, want METRICS_LISTEN_ADDR without %s", msg, addr)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("serveOps error = %q, want it to wrap %v", err, want)
+				}
+			}
+		})
 	}
 }
 

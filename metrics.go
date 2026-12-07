@@ -204,7 +204,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, opsListenError(err)
+		return nil, opsListenError(ctx, err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -225,18 +225,37 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	}, nil
 }
 
-// opsListenError keeps a bind failure's cause and drops the address, which
-// httpserver quotes into the error: a miswired METRICS_LISTEN_ADDR can hold a
-// credential. Any other error, an ALLOWED_HOSTS refusal naming entries by
-// position, passes unchanged.
-func opsListenError(err error) error {
+// opsListenError rewrites a failed ListenOps to name METRICS_LISTEN_ADDR
+// without its value, which httpserver quotes into every bind error: a miswired
+// setting can hold a credential. Its arms, in order:
+//   - ctx has ended: the context error and any cause the caller gave, read
+//     from ctx, whatever the error chain holds;
+//   - a name or port lookup failed: the resolver's reason (no such host,
+//     unknown port), never the DNSError's Name, which holds the value;
+//   - the address does not parse: its reason (missing port in address,
+//     invalid port), never the AddrError's Addr, which holds the value;
+//   - the bind syscall failed: its errno (address already in use);
+//   - any other *net.OpError: a fixed hint.
+//
+// At httpserver v2.0.0-dev.16 every bind failure is a context cause or a
+// *net.OpError, so only ListenOps' own refusals pass unchanged: an
+// ALLOWED_HOSTS entry named by position, or a missing handler, neither
+// holding an operator value.
+func opsListenError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
+			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w: %w", ctxErr, cause)
+		}
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
+	}
+	if de, ok := errors.AsType[*net.DNSError](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
+	}
+	if ae, ok := errors.AsType[*net.AddrError](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
+	}
 	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
-	}
-	for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
-		if errors.Is(err, ctxErr) {
-			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
-		}
 	}
 	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return errors.New("METRICS_LISTEN_ADDR: not an address the container can listen on; give host:port, such as :9470")
