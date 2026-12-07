@@ -275,9 +275,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 }
 
 // TestServeOpsCancelledBindNamesTheSettingOnly: a bind still retrying a taken
-// port when its context ends reports the context's error and cause, or the
-// errno, without the address, whether the context timed out or was cancelled
-// with a cause. Which one it reports is a race in httpserver's retry loop
+// port when its context ends reports the context's error, never its cause, or
+// the errno, without the address, whether the context timed out or was
+// cancelled with a cause. Which one it reports is a race in httpserver's retry loop
 // (listenaddrs.go:52-65 at v2.0.0-dev.16). Both are correct, so the test
 // accepts either; TestOpsListenErrorPrecedence pins each arm without timing.
 func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
@@ -303,7 +303,7 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 			timer := time.AfterFunc(300*time.Millisecond, func() { cancel(shuttingDown) })
 			t.Cleanup(func() { timer.Stop(); cancel(nil) })
 			return ctx
-		}, want: []error{context.Canceled, shuttingDown}},
+		}, want: []error{context.Canceled}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := serveOps(tc.ctx(t), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
@@ -312,6 +312,9 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 			}
 			if msg := err.Error(); strings.Contains(msg, addr) || !strings.Contains(msg, "METRICS_LISTEN_ADDR") {
 				t.Errorf("serveOps error = %q, want METRICS_LISTEN_ADDR without %s", msg, addr)
+			}
+			if errors.Is(err, shuttingDown) || strings.Contains(err.Error(), shuttingDown.Error()) {
+				t.Errorf("serveOps error = %q, carries the context's cause", err)
 			}
 			if errors.Is(err, syscall.EADDRINUSE) {
 				return
@@ -323,6 +326,41 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOpsListenerStoppedLogsTheBoundAddress: the ERROR record of an ops
+// listener that stopped gives the address it bound, never the configured
+// value, since a host name that binds can hold free text, and still names
+// METRICS_LISTEN_ADDR. Ending the context before httpserver starts serving
+// forces the record but races the serving goroutine, so each attempt that
+// wins the race and logs nothing is retried. Not parallel: it swaps
+// slog.Default.
+func TestOpsListenerStoppedLogsTheBoundAddress(t *testing.T) {
+	const configured = "localhost:0"
+	read := logLines(t)
+	for range 200 {
+		ctx, cancel := context.WithCancel(t.Context())
+		stop, err := serveOps(ctx, configured, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
+		cancel()
+		if err != nil {
+			t.Fatalf("serveOps(%q) = %v, want it bound", configured, err)
+		}
+		stop()
+		for _, l := range read() {
+			if !strings.Contains(l, `msg="ops listener stopped"`) {
+				continue
+			}
+			if strings.Contains(l, "localhost") || !strings.Contains(l, "METRICS_LISTEN_ADDR") {
+				t.Errorf("stopped record = %s, want METRICS_LISTEN_ADDR named and not the configured %q", l, configured)
+			}
+			host, _, err := net.SplitHostPort(parseLogfmt(t, l)["address"])
+			if err != nil || net.ParseIP(host) == nil {
+				t.Errorf("stopped record address = %q, want the bound IP and port", parseLogfmt(t, l)["address"])
+			}
+			return
+		}
+	}
+	t.Fatal("no attempt ended the context before serving began, so no stopped record was logged")
 }
 
 // patCanary is longer than the 64 bytes httpserver keeps of a value it quotes.
@@ -432,9 +470,9 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 // pair red. Every case also asserts the value is absent and the setting named.
 func TestOpsListenErrorPrecedence(t *testing.T) {
 	t.Parallel()
-	shuttingDown := errors.New("shutting down")
+	cause := errors.New(patCanary)
 	cancelled, cancel := context.WithCancelCause(t.Context())
-	cancel(shuttingDown)
+	cancel(cause)
 	type arm struct {
 		name, setting, want string
 		ended               bool
@@ -465,10 +503,11 @@ func TestOpsListenErrorPrecedence(t *testing.T) {
 		},
 		{
 			// The shape httpserver returns when ctx ends during its retry wait:
-			// the cause, wrapped in text quoting the address.
+			// the cause, wrapped in text quoting the address. The cause holds
+			// the canary too, so a cause carried into the error is caught.
 			name: "context", setting: "METRICS_LISTEN_ADDR", ended: true,
-			want: "METRICS_LISTEN_ADDR: cannot listen on the address: context canceled: shutting down",
-			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", patCanary, shuttingDown),
+			want: "METRICS_LISTEN_ADDR: cannot listen on the address: context canceled",
+			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", patCanary, cause),
 		},
 	}
 	check := func(t *testing.T, ended bool, hosts []string, err error, setting, want string) {

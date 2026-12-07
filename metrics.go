@@ -217,7 +217,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	go func() {
 		defer close(done)
 		if err := httpserver.RunWithOps(ctx, ops); err != nil {
-			slog.Error("ops listener stopped", "address", addr, "error", err)
+			slog.Error("ops listener stopped", "address", bound.String(), "error", err)
 		}
 	}()
 	slog.Info("ops listener started", "address", bound.String())
@@ -229,12 +229,11 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 
 // opsListenError rebuilds a failed ListenOps without httpserver's text, which
 // quotes a capped copy of the address; a miswired setting can hold a
-// credential. The ALLOWED_HOSTS, DNSError, AddrError and errno arms carry no
-// httpserver text and no part of the address, only net's reason (a DNSError's
-// or AddrError's Err, never its Name or Addr) or the errno. The context arm
-// also prints the cancel cause, whose text is the caller's to keep free of
-// operator values. Arm order: ALLOWED_HOSTS, DNSError reason, AddrError
-// reason, errno, context; TestOpsListenErrorPrecedence pins every pair.
+// credential. No arm carries httpserver text or any part of the address, only
+// net's reason (a DNSError's or AddrError's Err, never its Name or Addr), the
+// errno or the context's error, never its cause. Arm order: ALLOWED_HOSTS,
+// DNSError reason, AddrError reason, errno, context;
+// TestOpsListenErrorPrecedence pins every pair.
 func opsListenError(ctx context.Context, hosts []string, err error) error {
 	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
 		return allowedHostsError(invalid)
@@ -255,9 +254,6 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
-			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w: %w", ctxErr, cause)
-		}
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
 	}
 	return errors.New("METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify")
