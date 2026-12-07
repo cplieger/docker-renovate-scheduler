@@ -277,12 +277,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 // TestServeOpsCancelledBindNamesTheSettingOnly: a bind still retrying a taken
 // port when its context ends reports the context's error and cause, or the
 // errno, without the address, whether the context timed out or was cancelled
-// with a cause. Which of the two it reports is a race inside httpserver's
-// retry loop (listenaddrs.go:52-65 at v2.0.0-dev.16): if ctx ends during the
-// wait, the error carries the cause, which reaches the context arm; if the
-// retry timer is picked first, the next bind sees the ended ctx and returns
-// the errno, which outranks the context. Both are correct, so the test accepts
-// either and TestOpsListenErrorPrecedence pins each arm without timing.
+// with a cause. Which one it reports is a race in httpserver's retry loop
+// (listenaddrs.go:52-65 at v2.0.0-dev.16). Both are correct, so the test
+// accepts either; TestOpsListenErrorPrecedence pins each arm without timing.
 func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

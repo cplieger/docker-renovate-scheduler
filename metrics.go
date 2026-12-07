@@ -227,22 +227,14 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	}, nil
 }
 
-// opsListenError rebuilds a failed ListenOps from what this package holds and
-// never from the library's text, which quotes a capped copy of the address no
-// redaction can match whole; a miswired setting can hold a credential. A bind
-// keeps only the standard library's reason, which holds no part of the
-// address: a DNSError's or an AddrError's Err, never its Name or Addr, which
-// hold the address; an errno; or the context's error and the cause it was
-// cancelled with.
-//
-// Precedence, when one failure carries more than one of these: ALLOWED_HOSTS
-// first, since ListenOps refuses it before it binds; then a DNSError's reason,
-// then an AddrError's (a tie-break only: an address that does not parse is
-// never looked up); then an errno; then the context. A specific reason from
-// the standard library is the most specific true statement about the failure
-// and the most useful to an operator, and the context is only a fallback for a
-// bind nothing more specific explains. TestOpsListenErrorPrecedence pins every
-// pair of arms.
+// opsListenError rebuilds a failed ListenOps without httpserver's text, which
+// quotes a capped copy of the address; a miswired setting can hold a
+// credential. The ALLOWED_HOSTS, DNSError, AddrError and errno arms carry no
+// httpserver text and no part of the address, only net's reason (a DNSError's
+// or AddrError's Err, never its Name or Addr) or the errno. The context arm
+// also prints the cancel cause, whose text is the caller's to keep free of
+// operator values. Arm order: ALLOWED_HOSTS, DNSError reason, AddrError
+// reason, errno, context; TestOpsListenErrorPrecedence pins every pair.
 func opsListenError(ctx context.Context, hosts []string, err error) error {
 	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
 		return allowedHostsError(invalid)
