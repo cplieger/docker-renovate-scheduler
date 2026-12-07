@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cplieger/go/httpserver/v2"
@@ -201,7 +206,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, err
+		return nil, opsListenError(ctx, hosts, err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -212,7 +217,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	go func() {
 		defer close(done)
 		if err := httpserver.RunWithOps(ctx, ops); err != nil {
-			slog.Error("ops listener stopped", "address", addr, "error", err)
+			slog.Error("ops listener stopped", "address", bound.String(), "error", err)
 		}
 	}()
 	slog.Info("ops listener started", "address", bound.String())
@@ -220,4 +225,71 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		cancel()
 		<-done
 	}, nil
+}
+
+// opsListenError rebuilds a failed ListenOps without httpserver's text, which
+// quotes a capped copy of the address; a miswired setting can hold a
+// credential. No arm carries httpserver text or any part of the address, only
+// net's reason (a DNSError's or AddrError's Err, never its Name or Addr), the
+// errno or the context's error, never its cause. Arm order: ALLOWED_HOSTS,
+// DNSError reason, AddrError reason, errno, context;
+// TestOpsListenErrorPrecedence pins every pair.
+func opsListenError(ctx context.Context, hosts []string, err error) error {
+	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
+		return allowedHostsError(invalid)
+	}
+	if de, ok := errors.AsType[*net.DNSError](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
+	}
+	if ae, ok := errors.AsType[*net.AddrError](err); ok {
+		switch ae.Err {
+		case noSuitableAddress:
+			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", ae.Err)
+		case missingPort, tooManyColons, missingBracket, unexpectedOpenBracket, unexpectedCloseBracket, invalidPort:
+			return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
+		}
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %s", ae.Err)
+	}
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
+	}
+	return errors.New("METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify")
+}
+
+// noSuitableAddress is the AddrError reason net gives a well-formed host:port
+// whose host resolves to no address it can bind, such as a .onion name.
+// Source: go1.27.4 net/net.go:438 errNoSuitableAddress, returned by
+// filterAddrList at net/ipsock.go:141.
+const noSuitableAddress = "no suitable address found"
+
+// The AddrError reasons for a value not in host:port form, which get the
+// host:port hint; any other AddrError reason is given without it. Source,
+// go1.27.4: every reason net.SplitHostPort gives (net/ipsock.go:167-168,
+// 185, 210 and 213) and the one LookupPort gives a numeric port outside
+// 0-65535 (net/lookup.go:431). TestHostPortReasonsAreTheStandardLibrarys
+// checks the set against the real functions.
+const (
+	missingPort            = "missing port in address"
+	tooManyColons          = "too many colons in address"
+	missingBracket         = "missing ']' in address"
+	unexpectedOpenBracket  = "unexpected '[' in address"
+	unexpectedCloseBracket = "unexpected ']' in address"
+	invalidPort            = "invalid port"
+)
+
+// allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their
+// one-based position, never by their text.
+func allowedHostsError(invalid []int) error {
+	positions := make([]string, len(invalid))
+	for i, idx := range invalid {
+		positions[i] = strconv.Itoa(idx + 1)
+	}
+	noun := "entry"
+	if len(invalid) > 1 {
+		noun = "entries"
+	}
+	return fmt.Errorf("ALLOWED_HOSTS: no Host can match %s %s: give a bare host name or IP address, with no scheme, path or CIDR prefix", noun, strings.Join(positions, ", "))
 }

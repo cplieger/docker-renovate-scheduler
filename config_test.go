@@ -51,6 +51,42 @@ func TestLoadInterval(t *testing.T) {
 	}
 }
 
+// logCanary is a value no setting accepts, so each setting takes its rejection
+// path, and one a log line could not contain by chance.
+const logCanary = "drs-canary-5f1e9b7c"
+
+// assertCanaryRedacted fails when any line holds logCanary, or when no WARN
+// line names setting, so the assertion cannot pass by the warning vanishing.
+func assertCanaryRedacted(t *testing.T, lines []string, setting string) {
+	t.Helper()
+	named := false
+	for _, line := range lines {
+		if strings.Contains(line, logCanary) {
+			t.Errorf("log line carries the %s value: %s", setting, line)
+		}
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, setting) {
+			named = true
+		}
+	}
+	if !named {
+		t.Errorf("no WARN line names %s; lines: %q", setting, lines)
+	}
+}
+
+func TestLoadInterval_MalformedValueNeverReachesTheLog(t *testing.T) {
+	read := logLines(t)
+	t.Setenv("RUN_INTERVAL", logCanary)
+	interval, enabled := loadInterval()
+	if interval != defaultInterval || !enabled {
+		t.Errorf("loadInterval() = (%v, %v), want (%v, true)", interval, enabled, defaultInterval)
+	}
+	lines := read()
+	assertCanaryRedacted(t, lines, "RUN_INTERVAL")
+	if !strings.Contains(strings.Join(lines, "\n"), `msg="cannot parse interval, using default" name=RUN_INTERVAL`) {
+		t.Errorf("missing the fallback warning; lines: %q", lines)
+	}
+}
+
 func TestLoadRunTimeout(t *testing.T) {
 	t.Run("default when unset", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "")
@@ -76,6 +112,15 @@ func TestLoadRunTimeout(t *testing.T) {
 			t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
 		}
 	})
+}
+
+func TestLoadRunTimeout_MalformedValueNeverReachesTheLog(t *testing.T) {
+	read := logLines(t)
+	t.Setenv("RUN_TIMEOUT", logCanary)
+	if got := loadRunTimeout(); got != defaultRunTimeout {
+		t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
+	}
+	assertCanaryRedacted(t, read(), "RUN_TIMEOUT")
 }
 
 func TestBaseDir(t *testing.T) {
@@ -416,12 +461,12 @@ func captureSetupLoggerOutput(t *testing.T, level string) string {
 
 func TestSetupLogger_WarnsOnlyForNonEmptyUnrecognizedLevel(t *testing.T) {
 	t.Run("unrecognized value names the fallback", func(t *testing.T) {
-		logs := captureSetupLoggerOutput(t, "  bogus  ")
-		if !strings.Contains(logs, `level=WARN msg="unrecognized LOG_LEVEL, using default"`) {
-			t.Errorf("setupLogger() log = %q, want the malformed-level warning", logs)
+		logs := captureSetupLoggerOutput(t, "  "+logCanary+"  ")
+		if !strings.Contains(logs, `level=WARN msg="unrecognized LOG_LEVEL, using default"`) || !strings.Contains(logs, "default=info") {
+			t.Errorf("setupLogger() log = %q, want the malformed-level warning with default=info", logs)
 		}
-		if !strings.Contains(logs, `value="  bogus  "`) || !strings.Contains(logs, "default=info") {
-			t.Errorf("setupLogger() log = %q, want the raw value echoed and default=info", logs)
+		if strings.Contains(logs, logCanary) {
+			t.Errorf("setupLogger() log = %q carries the LOG_LEVEL value", logs)
 		}
 	})
 

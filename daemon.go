@@ -138,7 +138,7 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	// refreshes on, so the two cannot disagree.
 	stopOps, err := serveOps(ctx, metricsListenAddr(), allowedHosts(), reg, newHealthz(st, d.lease))
 	if err != nil {
-		slog.Error("cannot start the ops listener", "value", metricsListenAddr(), "error", err)
+		slog.Error("cannot start the ops listener", "error", err)
 		_ = ln.Close()
 		return daemonStopped(err)
 	}
