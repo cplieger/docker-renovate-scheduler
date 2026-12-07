@@ -227,7 +227,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 		{name: "unknown port", addr: "127.0.0.1:" + logCanary, value: logCanary, reason: "unknown port"},
 		// .invalid never resolves (RFC 6761), and the operator already gave
 		// host:port, so the record gives the reason and no host:port hint.
-		{name: "unresolvable host", addr: logCanary + ".invalid:9470", value: logCanary, reason: "no such host"},
+		// The resolver's own reason depends on the runner's DNS, so the case
+		// asserts the fixed text the lookup arm writes.
+		{name: "unresolvable host", addr: logCanary + ".invalid:9470", value: logCanary, reason: "cannot resolve the address"},
 		{name: "taken", addr: taken.Addr().String(), value: taken.Addr().String(), reason: "address already in use"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,6 +308,40 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 				if !errors.Is(err, want) {
 					t.Errorf("serveOps error = %q, want it to wrap %v", err, want)
 				}
+			}
+		})
+	}
+}
+
+// TestOpsListenErrorRedactsAnUnclassifiedError: a ListenOps failure no arm
+// recognises keeps the library's text, which names its own setting, with the
+// address redacted, so a new httpserver error shape cannot put the value back.
+func TestOpsListenErrorRedactsAnUnclassifiedError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "quotes the address",
+			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", logCanary, errors.New("a reason no arm classifies")),
+			want: `httpserver: METRICS_LISTEN_ADDR "[redacted]": a reason no arm classifies`,
+		},
+		{
+			name: "names another setting",
+			err:  errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix"),
+			want: "httpserver: ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := opsListenError(context.Background(), logCanary, tc.err).Error()
+			if strings.Contains(got, logCanary) {
+				t.Errorf("opsListenError = %q, carries the METRICS_LISTEN_ADDR value", got)
+			}
+			if got != tc.want {
+				t.Errorf("opsListenError = %q, want %q", got, tc.want)
 			}
 		})
 	}

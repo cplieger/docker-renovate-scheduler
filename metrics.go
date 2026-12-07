@@ -14,6 +14,7 @@ import (
 	"github.com/cplieger/go/measure/v2"
 	"github.com/cplieger/go/scheduler/v2"
 	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/textsafe"
 )
 
 const metricsPrefix = "renovate_scheduler"
@@ -204,7 +205,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, opsListenError(ctx, err)
+		return nil, opsListenError(ctx, addr, err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -226,22 +227,12 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 }
 
 // opsListenError rewrites a failed ListenOps to name METRICS_LISTEN_ADDR
-// without its value, which httpserver quotes into every bind error: a miswired
-// setting can hold a credential. Its arms, in order:
-//   - ctx has ended: the context error and any cause the caller gave, read
-//     from ctx, whatever the error chain holds;
-//   - a name or port lookup failed: the resolver's reason (no such host,
-//     unknown port), never the DNSError's Name, which holds the value;
-//   - the address does not parse: its reason (missing port in address,
-//     invalid port), never the AddrError's Addr, which holds the value;
-//   - the bind syscall failed: its errno (address already in use);
-//   - any other *net.OpError: a fixed hint.
-//
-// At httpserver v2.0.0-dev.16 every bind failure is a context cause or a
-// *net.OpError, so only ListenOps' own refusals pass unchanged: an
-// ALLOWED_HOSTS entry named by position, or a missing handler, neither
-// holding an operator value.
-func opsListenError(ctx context.Context, err error) error {
+// without its value: httpserver quotes the address into every bind error, and
+// a miswired setting can hold a credential. Only a net error's Err text is
+// value-free; a DNSError's Name and an AddrError's Addr hold the address. An
+// error no arm classifies keeps the library's own text, which names its
+// setting, with every occurrence of addr redacted.
+func opsListenError(ctx context.Context, addr string, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
 			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w: %w", ctxErr, cause)
@@ -260,5 +251,6 @@ func opsListenError(ctx context.Context, err error) error {
 	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return errors.New("METRICS_LISTEN_ADDR: not an address the container can listen on; give host:port, such as :9470")
 	}
-	return err
+	text, _ := textsafe.RedactSingleLineCapped(err.Error(), 256, "...", addr)
+	return errors.New(text)
 }
