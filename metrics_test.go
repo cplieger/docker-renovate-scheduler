@@ -22,6 +22,7 @@ import (
 	"github.com/cplieger/go/measure/v2"
 	"github.com/cplieger/go/scheduler/v2"
 	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/textsafe"
 )
 
 func TestMetricsListenAddrTrimsInvisibleEdges(t *testing.T) {
@@ -230,6 +231,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 		// The resolver's own reason depends on the runner's DNS, so the case
 		// asserts the fixed text the lookup arm writes.
 		{name: "unresolvable host", addr: logCanary + ".invalid:9470", value: logCanary, reason: "cannot resolve the address"},
+		// A .onion host is well formed but never resolves to a bindable
+		// address, so it gets the reason and no host:port hint.
+		{name: "no suitable address", addr: logCanary + ".onion:9470", value: logCanary, reason: "cannot resolve the address: no suitable address found"},
 		{name: "taken", addr: taken.Addr().String(), value: taken.Addr().String(), reason: "address already in use"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -313,32 +317,72 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 	}
 }
 
-// TestOpsListenErrorRedactsAnUnclassifiedError: a ListenOps failure no arm
-// recognises keeps the library's text, which names its own setting, with the
-// address redacted, so a new httpserver error shape cannot put the value back.
-func TestOpsListenErrorRedactsAnUnclassifiedError(t *testing.T) {
+// patCanary is shaped like a fine-grained GitHub token, 93 bytes, so it is
+// longer than the 64 bytes httpserver keeps of a value it quotes.
+const patCanary = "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V4"
+
+// carriesPart reports whether text holds any 8 bytes of secret in a row, so a
+// capped or partly rewritten copy counts as well as the whole value.
+func carriesPart(text, secret string) bool {
+	for i := 0; i+8 <= len(secret); i++ {
+		if strings.Contains(text, secret[i:i+8]) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestOpsListenErrorQuotesNoLibraryText: a failed ListenOps is rebuilt from
+// fields this package holds, so no part of an operator value survives in any
+// form httpserver writes it, and the setting is still named. The errors are
+// built the way httpserver's listenError builds them, value capped at 64 bytes
+// and control bytes rewritten, with a reason no bind arm classifies.
+func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 	t.Parallel()
+	if len(patCanary) <= 64 {
+		t.Fatalf("patCanary is %d bytes, want more than httpserver's 64-byte bound", len(patCanary))
+	}
+	library := func(addr string) error {
+		return fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", textsafe.SanitizeSingleLineBounded(addr, 64), errors.New("a reason no arm classifies"))
+	}
+	const unclassified = "METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify"
+	const hostsReason = ": give a bare host name or IP address, with no scheme, path or CIDR prefix"
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
 	for _, tc := range []struct {
-		name string
-		err  error
-		want string
+		name, secret, setting, want string
+		ctx                         context.Context
+		hosts                       []string
+		err                         error
 	}{
+		{name: "over the 64-byte value bound", secret: patCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(patCanary + ":9470")},
+		{name: "interior control byte", secret: patCanary[:20], setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library("host\x01" + patCanary[:20] + ":9470")},
+		{name: "short clean address", secret: logCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(logCanary + ":9470")},
 		{
-			name: "quotes the address",
-			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", logCanary, errors.New("a reason no arm classifies")),
-			want: `httpserver: METRICS_LISTEN_ADDR "[redacted]": a reason no arm classifies`,
+			name: "ALLOWED_HOSTS entries", secret: patCanary, setting: "ALLOWED_HOSTS",
+			want:  "ALLOWED_HOSTS: no Host can match entries 1, 4" + hostsReason,
+			hosts: []string{"https://" + patCanary, "", "renovate", patCanary + "/path"},
+			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entries 1, 4" + hostsReason),
 		},
 		{
-			name: "names another setting",
-			err:  errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix"),
-			want: "httpserver: ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix",
+			name: "ALLOWED_HOSTS after the context ended", secret: patCanary, setting: "ALLOWED_HOSTS",
+			want: "ALLOWED_HOSTS: no Host can match entry 1" + hostsReason, ctx: ended,
+			hosts: []string{"https://" + patCanary},
+			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1" + hostsReason),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := opsListenError(context.Background(), logCanary, tc.err).Error()
-			if strings.Contains(got, logCanary) {
-				t.Errorf("opsListenError = %q, carries the METRICS_LISTEN_ADDR value", got)
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = t.Context()
+			}
+			got := opsListenError(ctx, tc.hosts, tc.err).Error()
+			if carriesPart(got, tc.secret) {
+				t.Errorf("opsListenError = %q, carries part of the operator value", got)
+			}
+			if !strings.Contains(got, tc.setting) {
+				t.Errorf("opsListenError = %q, does not name %s", got, tc.setting)
 			}
 			if got != tc.want {
 				t.Errorf("opsListenError = %q, want %q", got, tc.want)

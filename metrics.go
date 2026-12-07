@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,7 +16,6 @@ import (
 	"github.com/cplieger/go/measure/v2"
 	"github.com/cplieger/go/scheduler/v2"
 	"github.com/cplieger/go/scheduler/v2/trigger"
-	"github.com/cplieger/go/textsafe"
 )
 
 const metricsPrefix = "renovate_scheduler"
@@ -205,7 +206,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, opsListenError(ctx, addr, err)
+		return nil, opsListenError(ctx, hosts, err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -226,13 +227,17 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	}, nil
 }
 
-// opsListenError rewrites a failed ListenOps to name METRICS_LISTEN_ADDR
-// without its value: httpserver quotes the address into every bind error, and
-// a miswired setting can hold a credential. Only a net error's Err text is
-// value-free; a DNSError's Name and an AddrError's Addr hold the address. An
-// error no arm classifies keeps the library's own text, which names its
-// setting, with every occurrence of addr redacted.
-func opsListenError(ctx context.Context, addr string, err error) error {
+// opsListenError rebuilds a failed ListenOps from what this package holds and
+// never from the library's text, which quotes a capped copy of the address no
+// redaction can match whole; a miswired setting can hold a credential. ListenOps
+// refuses ALLOWED_HOSTS before it binds, so that case is read from hosts. A
+// bind keeps only the standard library's fixed reason: a DNSError's or an
+// AddrError's Err (never its Name or Addr, which hold the address), an errno,
+// or the context's error and the cause it was cancelled with.
+func opsListenError(ctx context.Context, hosts []string, err error) error {
+	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
+		return allowedHostsError(invalid)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
 			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w: %w", ctxErr, cause)
@@ -243,14 +248,31 @@ func opsListenError(ctx context.Context, addr string, err error) error {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
 	}
 	if ae, ok := errors.AsType[*net.AddrError](err); ok {
+		if ae.Err == noSuitableAddress {
+			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", ae.Err)
+		}
 		return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
 	}
 	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
 	}
-	if _, ok := errors.AsType[*net.OpError](err); ok {
-		return errors.New("METRICS_LISTEN_ADDR: not an address the container can listen on; give host:port, such as :9470")
+	return errors.New("METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify")
+}
+
+// noSuitableAddress is the AddrError reason net gives a well-formed host:port
+// whose host resolves to no address it can bind, such as a .onion name.
+const noSuitableAddress = "no suitable address found"
+
+// allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their
+// one-based position, never by their text.
+func allowedHostsError(invalid []int) error {
+	positions := make([]string, len(invalid))
+	for i, idx := range invalid {
+		positions[i] = strconv.Itoa(idx + 1)
 	}
-	text, _ := textsafe.RedactSingleLineCapped(err.Error(), 256, "...", addr)
-	return errors.New(text)
+	noun := "entry"
+	if len(invalid) > 1 {
+		noun = "entries"
+	}
+	return fmt.Errorf("ALLOWED_HOSTS: no Host can match %s %s: give a bare host name or IP address, with no scheme, path or CIDR prefix", noun, strings.Join(positions, ", "))
 }
