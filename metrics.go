@@ -238,20 +238,23 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
 		return allowedHostsError(invalid)
 	}
+	if de, ok := errors.AsType[*net.DNSError](err); ok {
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
+	}
+	if ae, ok := errors.AsType[*net.AddrError](err); ok {
+		switch ae.Err {
+		case noSuitableAddress:
+			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", ae.Err)
+		case missingPort, tooManyColons, invalidPort:
+			return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
+		}
+		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %s", ae.Err)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if cause := context.Cause(ctx); !errors.Is(cause, ctxErr) {
 			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w: %w", ctxErr, cause)
 		}
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", ctxErr)
-	}
-	if de, ok := errors.AsType[*net.DNSError](err); ok {
-		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
-	}
-	if ae, ok := errors.AsType[*net.AddrError](err); ok {
-		if ae.Err == noSuitableAddress {
-			return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", ae.Err)
-		}
-		return fmt.Errorf("METRICS_LISTEN_ADDR: not an address the container can listen on: %s; give host:port, such as :9470", ae.Err)
 	}
 	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot listen on the address: %w", errno)
@@ -263,6 +266,15 @@ func opsListenError(ctx context.Context, hosts []string, err error) error {
 // whose host resolves to no address it can bind, such as a .onion name.
 // Source: go1.27.4 net/net.go errNoSuitableAddress, returned by filterAddrList in net/ipsock.go.
 const noSuitableAddress = "no suitable address found"
+
+// The AddrError reasons that get the host:port hint; any other reason is
+// given without it. Source: go1.27.4 net/ipsock.go:167-168 (SplitHostPort's
+// missingPort and tooManyColons) and net/lookup.go:431 (a port outside 0-65535).
+const (
+	missingPort   = "missing port in address"
+	tooManyColons = "too many colons in address"
+	invalidPort   = "invalid port"
+)
 
 // allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their
 // one-based position, never by their text.

@@ -225,6 +225,9 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 		{name: "malformed", addr: "not-a-port", value: "not-a-port", reason: "missing port in address", hint: true},
 		{name: "canary", addr: logCanary, value: logCanary, reason: "missing port in address", hint: true},
 		{name: "invalid port", addr: ":99999", value: "99999", reason: "invalid port", hint: true},
+		// A reason outside the three the hint names keeps its reason and
+		// gets no host:port hint.
+		{name: "unclosed bracket", addr: "[" + logCanary + ":9470", value: logCanary, reason: "missing ']' in address"},
 		{name: "unknown port", addr: "127.0.0.1:" + logCanary, value: logCanary, reason: "unknown port"},
 		// .invalid never resolves (RFC 6761), and the operator already gave
 		// host:port, so the record gives the reason and no host:port hint.
@@ -361,6 +364,21 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 			name: "no suitable address", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
 			want: "METRICS_LISTEN_ADDR: cannot resolve the address: no suitable address found",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "no suitable address found", Addr: logCanary + ".onion"}},
+		},
+		// The reason a malformed address gives outranks an ended context, so a
+		// bind that fails both ways still says what is wrong with the value.
+		{
+			name: "malformed address after the context ended", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: missing port in address; give host:port, such as :9470",
+			ctx:  ended,
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: logCanary}},
+		},
+		// An AddrError reason that is not about host:port form gets no
+		// host:port hint.
+		{
+			name: "address reason outside the parse set", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			want: "METRICS_LISTEN_ADDR: cannot listen on the address: unknown network",
+			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "unknown network", Addr: logCanary}},
 		},
 		{
 			name: "ALLOWED_HOSTS entries", secret: patCanary, setting: "ALLOWED_HOSTS",
