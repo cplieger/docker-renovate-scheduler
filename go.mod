@@ -1,6 +1,6 @@
 module github.com/cplieger/docker-renovate-scheduler
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cplieger/forgeapi/v3 v3.0.0-dev.14
