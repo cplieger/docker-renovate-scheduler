@@ -12,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cplieger/go/httpserver/v2"
+	"github.com/cplieger/go/httpserver/v3"
 	"github.com/cplieger/go/measure/v2"
-	"github.com/cplieger/go/scheduler/v2"
-	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 )
 
 const metricsPrefix = "renovate_scheduler"
@@ -192,14 +192,19 @@ func (m *runMetrics) rejectedRun(err error) {
 	m.rejected.Add(1, reason)
 }
 
-// serveOps binds the ops listener on addr and serves reg's page and healthz on
-// it until ctx ends or stop is called; stop shuts the server down and waits for
-// it. An empty addr opens no listener; a bind or host-list failure is returned
-// and nothing is served.
-func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Registry, healthz http.Handler) (stop func(), err error) {
+// runWithOps serves a bound ops listener; a test replaces it to make the serve
+// loop fail, which no real listener does on demand.
+var runWithOps = httpserver.RunWithOps
+
+// serveOps binds the ops listener on addr and serves reg's page, healthz and
+// readyz on it until ctx ends or stop is called; stop shuts the server down and
+// waits for it. An empty addr opens no listener; a bind or host-list failure is
+// returned and nothing is served.
+func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Registry, healthz, readyz http.Handler) (stop func(), err error) {
 	ops, err := httpserver.ListenOps(ctx, httpserver.OpsConfig{
 		Metrics:      reg.Handler(),
 		Healthz:      healthz,
+		Readyz:       readyz,
 		Setting:      "METRICS_LISTEN_ADDR",
 		Addr:         addr,
 		HostsSetting: "ALLOWED_HOSTS",
@@ -216,7 +221,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := httpserver.RunWithOps(ctx, ops); err != nil {
+		if err := runWithOps(ctx, ops); err != nil {
 			slog.Error("ops listener stopped", "address", bound.String(), "error", err)
 		}
 	}()

@@ -16,14 +16,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cplieger/go/health/v2"
+	"github.com/cplieger/go/httpserver/v3"
 	"github.com/cplieger/go/measure/v2"
-	"github.com/cplieger/go/scheduler/v2"
-	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/textsafe"
 )
 
@@ -306,7 +308,7 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 		}, want: []error{context.Canceled}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := serveOps(tc.ctx(t), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
+			_, err := serveOps(tc.ctx(t), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour), newReadyz(new(atomic.Bool)))
 			if err == nil {
 				t.Fatal("serveOps on a taken port = nil, want an error")
 			}
@@ -329,38 +331,45 @@ func TestServeOpsCancelledBindNamesTheSettingOnly(t *testing.T) {
 }
 
 // TestOpsListenerStoppedLogsTheBoundAddress: the ERROR record of an ops
-// listener that stopped gives the address it bound, never the configured
-// value, since a host name that binds can hold free text, and still names
-// METRICS_LISTEN_ADDR. Ending the context before httpserver starts serving
-// forces the record but races the serving goroutine, so each attempt that
-// wins the race and logs nothing is retried. Not parallel: it swaps
-// slog.Default.
+// listener whose serve loop failed gives the address it bound, never the
+// configured value, since a host name that binds can hold free text, and
+// carries httpserver's error, which names METRICS_LISTEN_ADDR. A stop is no
+// failure, and only an accept loop that fails ends the serve with an error,
+// which no real listener does on demand, so runWithOps serves until stop and
+// then answers that failure. Not parallel: it swaps slog.Default and
+// runWithOps.
 func TestOpsListenerStoppedLogsTheBoundAddress(t *testing.T) {
 	const configured = "localhost:0"
-	read := logLines(t)
-	for range 200 {
-		ctx, cancel := context.WithCancel(t.Context())
-		stop, err := serveOps(ctx, configured, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour))
-		cancel()
-		if err != nil {
-			t.Fatalf("serveOps(%q) = %v, want it bound", configured, err)
+	const failure = "httpserver: METRICS_LISTEN_ADDR stopped: the serve loop failed"
+	serve := runWithOps
+	t.Cleanup(func() { runWithOps = serve })
+	runWithOps = func(ctx context.Context, ops *httpserver.Ops, served ...httpserver.Served) error {
+		if err := serve(ctx, ops, served...); err != nil {
+			return err
 		}
-		stop()
-		for _, l := range read() {
-			if !strings.Contains(l, `msg="ops listener stopped"`) {
-				continue
-			}
-			if strings.Contains(l, "localhost") || !strings.Contains(l, "METRICS_LISTEN_ADDR") {
-				t.Errorf("stopped record = %s, want METRICS_LISTEN_ADDR named and not the configured %q", l, configured)
-			}
-			host, _, err := net.SplitHostPort(parseLogfmt(t, l)["address"])
-			if err != nil || net.ParseIP(host) == nil {
-				t.Errorf("stopped record address = %q, want the bound IP and port", parseLogfmt(t, l)["address"])
-			}
-			return
-		}
+		return errors.New(failure)
 	}
-	t.Fatal("no attempt ended the context before serving began, so no stopped record was logged")
+	read := logLines(t)
+	stop, err := serveOps(t.Context(), configured, nil, measure.NewRegistry(metricsPrefix),
+		newHealthz(health.NewStatus(), time.Hour), newReadyz(new(atomic.Bool)))
+	if err != nil {
+		t.Fatalf("serveOps(%q) = %v, want it bound", configured, err)
+	}
+	stop()
+	for _, l := range read() {
+		if !strings.Contains(l, `msg="ops listener stopped"`) {
+			continue
+		}
+		if strings.Contains(l, "localhost") || !strings.Contains(l, failure) {
+			t.Errorf("stopped record = %s, want %q and not the configured %q", l, failure, configured)
+		}
+		host, _, err := net.SplitHostPort(parseLogfmt(t, l)["address"])
+		if err != nil || net.ParseIP(host) == nil {
+			t.Errorf("stopped record address = %q, want the bound IP and port", parseLogfmt(t, l)["address"])
+		}
+		return
+	}
+	t.Fatal("a failed serve loop logged no stopped record")
 }
 
 // patCanary is longer than the 64 bytes httpserver keeps of a value it quotes.

@@ -13,7 +13,7 @@ This page covers what docker-renovate-scheduler reports, how to get alerts from 
 
 ## Metrics
 
-Set `METRICS_LISTEN_ADDR` to an address such as `:9470`, and publish that port. The container then serves Prometheus metrics at `/metrics` and a health check at `/healthz` on it. Left unset, the image opens no port. The page has no login, so keep the port on your network. `ALLOWED_HOSTS` limits the `Host` names it serves: a request whose `Host` is not listed gets `403` with the code `host_not_allowed`, a request from the container itself always passes, and unset serves every `Host`. An address the container cannot listen on stops it at start with `cannot start the ops listener`.
+Set `METRICS_LISTEN_ADDR` to an address such as `:9470`, and publish that port. The container then serves Prometheus metrics at `/metrics`, a health check at `/healthz` and a readiness check at `/readyz` on it. Left unset, the image opens no port. The page has no login, so keep the port on your network. `ALLOWED_HOSTS` limits the `Host` names it serves: a request whose `Host` is not listed gets `403` with the code `host_not_allowed`, a request from the container itself always passes, and unset serves every `Host`. An address the container cannot listen on stops it at start with `cannot start the ops listener`.
 
 Every series starts with `renovate_scheduler_`. `scope` is `full` for a run over every repository and `scoped` for a run that named repositories, and a scope's run series appear at its first completed run. After a restart, the counters start again from 0, and the full scope's last success comes back from `/data`.
 
@@ -65,7 +65,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | --- | --- | --- |
 | `container started` | INFO | `mode`, `interval`, `timeout`, `base_dir`, `startup_run` |
 | `ops listener started` | INFO | `address` |
-| `ops listener stopped` | ERROR | `address`, `error`. `/metrics` and `/healthz` stop answering, while the scheduler keeps running |
+| `ops listener stopped` | ERROR | `address`, `error`. `/metrics`, `/healthz` and `/readyz` stop answering, while the scheduler keeps running |
 | `github auth mode` | INFO | `mode` (`app` or `token`), and `app_id` and `installation_id` for an App |
 | `run timeout capped to the installation token's life` | INFO | `trigger`, `run_timeout`, `effective`. App mode only, before a run whose token expires before `RUN_TIMEOUT` would |
 | `github app configuration invalid` | ERROR | `error`, `hint`. The container stops |
@@ -89,7 +89,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `halting run admission: renovate run process group survived the kill sweep` | ERROR | `trigger` |
 | `trigger request rejected` | WARN | `repos`, `reason` |
 | `run cancelled by shutdown` | WARN | `stage`, `trigger`, `repos` |
-| `http` | INFO, or DEBUG for `/metrics` and `/healthz` | `method`, `path`, `status`, `duration_ms`, `request_id`. One line per request to the metrics listener |
+| `http` | INFO, or DEBUG for `/metrics`, `/healthz` and `/readyz` | `method`, `path`, `status`, `duration_ms`, `request_id`. One line per request to the metrics listener |
 
 A `docker exec` run's own command writes `triggered run accepted`, `triggered run started`, then `triggered run complete`, `triggered run tolerated a failure` (WARN, exit 0) or `triggered run failed`. It writes them to the log of whatever ran it and exits with the run's result.
 
@@ -156,6 +156,7 @@ Renovate's `Repository finished` line names the repository and its `result`, suc
 | Route | Method | Port | Login | Answers |
 | --- | --- | --- | --- | --- |
 | `/healthz` | `GET`, `HEAD` | `METRICS_LISTEN_ADDR`, unset by default | none | `200 {"status":"ok"}`, or `503 {"status":"unhealthy","reasons":[...]}` |
+| `/readyz` | `GET`, `HEAD` | the same port | none | `200` with no body once the container has started, whether or not GitHub answers, or `503` with no body from the start of a shutdown |
 | `/metrics` | `GET` | the same port | none, so keep the port on your network | Prometheus text format |
 
 **What healthy means.** The last completed run succeeded, or failed in a way that is still tolerated, and the container is not shutting down. With the built-in schedule, the container is also unhealthy from start until a due startup run succeeds. It is unhealthy too when no run has finished for twice `RUN_INTERVAL` plus `RUN_TIMEOUT`, 13 hours at the defaults. In GitHub App mode each run starts with a token request of up to 2 minutes, so that time is 2 minutes longer. A run waiting out a GitHub App token rate limit keeps a healthy verdict fresh, so the wait does not count as a stopped schedule, and an unhealthy verdict stays unhealthy. `/healthz` names which of these failed in `reasons`. GitHub being unreachable makes the container unhealthy only once the failures it causes have lasted 2 hours. [How it works](how-it-works.md#health) explains how the container decides.
