@@ -14,8 +14,8 @@ import (
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v2"
-	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 )
 
 var errContainmentLost = errors.New("renovate run process group survived the kill sweep")
