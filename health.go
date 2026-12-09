@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/cplieger/go/health/v2"
@@ -46,4 +47,16 @@ func newHealthz(st *health.Status, lease time.Duration) http.Handler {
 		health.Check{Signal: st, Reason: reasonRunFailed},
 		health.Check{Signal: st.Fresh(lease), Reason: reasonStuck},
 	)
+}
+
+// newReadyz serves /readyz: an empty 200 while ready holds, 503 otherwise. It
+// never reads GitHub, so an outage there cannot take the container out of
+// service.
+func newReadyz(ready *atomic.Bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	})
 }

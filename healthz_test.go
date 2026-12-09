@@ -11,12 +11,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/measure/v2"
+	"github.com/cplieger/go/ownersock"
 	"github.com/cplieger/go/slogx/capture"
 )
 
@@ -64,7 +66,7 @@ func TestServeMetricsServesHealthz(t *testing.T) {
 	lease := runLease(time.Hour, true, 30*time.Minute, false)
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	stop, err := serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(st, lease))
+	stop, err := serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(st, lease), newReadyz(new(atomic.Bool)))
 	if err != nil {
 		cancel()
 		t.Fatalf("serveOps(%q) error = %v", addr, err)
@@ -139,7 +141,7 @@ func TestServeMetricsLogsStraysButNotScrapes(t *testing.T) {
 	rec := capture.Default(t)
 	st := health.NewStatus()
 	addr := freeAddr(t)
-	stop, err := serveOps(t.Context(), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(st, time.Hour))
+	stop, err := serveOps(t.Context(), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(st, time.Hour), newReadyz(new(atomic.Bool)))
 	if err != nil {
 		t.Fatalf("serveOps(%q) error = %v", addr, err)
 	}
@@ -340,11 +342,12 @@ func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 	}
 	reg := measure.NewRegistry(metricsPrefix)
 	healthz := newHealthz(health.NewStatus(), time.Hour)
+	readyz := newReadyz(new(atomic.Bool))
 	get := func(hosts []string, host string) (int, string) {
 		t.Helper()
 		addr := freeAddr(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		stop, err := serveOps(ctx, addr, hosts, reg, healthz)
+		stop, err := serveOps(ctx, addr, hosts, reg, healthz, readyz)
 		if err != nil {
 			cancel()
 			t.Fatalf("serveOps = %v", err)
@@ -372,7 +375,129 @@ func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 	if code, body := get([]string{"renovate"}, "attacker.example"); code != http.StatusForbidden || !strings.Contains(body, "host_not_allowed") {
 		t.Errorf("an unlisted Host answered %d %q, want 403 host_not_allowed", code, body)
 	}
-	if _, err := serveOps(t.Context(), freeAddr(t), []string{"https://bad"}, reg, healthz); err == nil || !strings.Contains(err.Error(), "ALLOWED_HOSTS") {
+	if _, err := serveOps(t.Context(), freeAddr(t), []string{"https://bad"}, reg, healthz, readyz); err == nil || !strings.Contains(err.Error(), "ALLOWED_HOSTS") {
 		t.Errorf("a malformed entry gave %v, want an error naming ALLOWED_HOSTS", err)
 	}
+}
+
+// getReadyz answers one request to url with method, and its status, headers
+// and body.
+func getReadyz(t *testing.T, client *http.Client, method, url string) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s /readyz: %v", method, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+// TestServeOpsServesReadyz pins /readyz on METRICS_LISTEN_ADDR: 503 while the
+// daemon is not ready, an empty 200 once it is, to GET and HEAD alike, never
+// cached, and 503 again once ready clears.
+func TestServeOpsServesReadyz(t *testing.T) {
+	var ready atomic.Bool
+	addr := freeAddr(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	stop, err := serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(health.NewStatus(), time.Hour), newReadyz(&ready))
+	if err != nil {
+		cancel()
+		t.Fatalf("serveOps(%q) error = %v", addr, err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		stop()
+	})
+	client := &http.Client{Timeout: 5 * time.Second}
+	url := "http://" + addr + "/readyz"
+
+	if code, _, _ := getReadyz(t, client, http.MethodGet, url); code != http.StatusServiceUnavailable {
+		t.Errorf("GET /readyz before ready = %d, want 503", code)
+	}
+	ready.Store(true)
+	code, header, body := getReadyz(t, client, http.MethodGet, url)
+	if code != http.StatusOK || body != "" {
+		t.Errorf("GET /readyz once ready = %d %q, want 200 with no body", code, body)
+	}
+	if got := header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET /readyz Cache-Control = %q, want no-store", got)
+	}
+	if code, _, _ := getReadyz(t, client, http.MethodHead, url); code != http.StatusOK {
+		t.Errorf("HEAD /readyz once ready = %d, want 200", code)
+	}
+	if code, _, _ := getReadyz(t, client, http.MethodPost, url); code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /readyz = %d, want 405", code)
+	}
+	ready.Store(false)
+	if code, _, _ := getReadyz(t, client, http.MethodGet, url); code != http.StatusServiceUnavailable {
+		t.Errorf("GET /readyz once ready clears = %d, want 503", code)
+	}
+}
+
+// TestDaemonServesReadyzOnceBooted: runDaemon wires /readyz to its own
+// readiness, so a booted daemon answers 200. Not parallel: it uses the
+// package-global health marker path.
+func TestDaemonServesReadyzOnceBooted(t *testing.T) {
+	addr := freeAddr(t)
+	daemonEnv(t, addr)
+	startDaemon(t)
+	getMetrics(t, addr)
+	client := &http.Client{Timeout: 5 * time.Second}
+	if code, _, _ := getReadyz(t, client, http.MethodGet, "http://"+addr+"/readyz"); code != http.StatusOK {
+		t.Errorf("GET /readyz on a booted daemon = %d, want 200", code)
+	}
+}
+
+// TestDaemonRunClearsReadyzAtShutdownStart: /readyz turns 503 as soon as
+// shutdown starts, while a run still drains and the listener, which runDaemon
+// serves on its own context past the drain, still answers.
+func TestDaemonRunClearsReadyzAtShutdownStart(t *testing.T) {
+	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	sock := testSocketPath(t)
+	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
+	if err != nil {
+		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
+	}
+	d, _ := newBareDaemon(t, recordingRunner("true", nil))
+	runOnce, awaitEntered, release := gatedRunOnce(t)
+	d.runOnce = runOnce
+	d.ready.Store(true)
+	addr := freeAddr(t)
+	stop, err := serveOps(t.Context(), addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(d.status, time.Hour), newReadyz(&d.ready))
+	if err != nil {
+		t.Fatalf("serveOps(%q) error = %v", addr, err)
+	}
+	t.Cleanup(stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, 0) }()
+	t.Cleanup(func() {
+		cancel()
+		release()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("daemon.run did not stop during test cleanup")
+		}
+	})
+	go func() { _ = runClient(sock, nil) }()
+	awaitEntered()
+	client := &http.Client{Timeout: 5 * time.Second}
+	url := "http://" + addr + "/readyz"
+	if code, _, _ := getReadyz(t, client, http.MethodGet, url); code != http.StatusOK {
+		t.Fatalf("GET /readyz while a run executes = %d, want 200", code)
+	}
+	cancel()
+	waitFor(t, 5*time.Second, func() bool {
+		code, _, _ := getReadyz(t, client, http.MethodGet, url)
+		return code == http.StatusServiceUnavailable
+	}, "GET /readyz never answered 503 once shutdown started")
 }

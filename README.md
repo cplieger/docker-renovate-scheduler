@@ -82,7 +82,7 @@ The scheduler reads these settings once at start, so recreate the container afte
 | `RUN_INTERVAL` | Time between runs, such as `1h` or `30m`. `off` waits for your own scheduler, such as a cron job, to start each run | `6h` |
 | `RUN_TIMEOUT` | Longest time one run may take before it is stopped and fails | `1h` |
 | `LOG_LEVEL` | `debug`, `info`, `warn` or `error`. Renovate also takes `trace` and `fatal`. Any other value stops Renovate. Log alert rules need `info` or `debug` | `info` |
-| `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page and `/healthz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
+| `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page, `/healthz` and `/readyz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
 | `ALLOWED_HOSTS` | Comma-separated `Host` names or IPs that port serves, such as `renovate-scheduler,192.0.2.10`. Unset serves every `Host`. A request from the container itself is always served. An entry no `Host` can match stops the container at start | _(unset)_ |
 | `GITHUB_APP_ID` | Your GitHub App's ID. With `GITHUB_APP_PRIVATE_KEY_FILE`, every run gets a fresh App installation token instead of `RENOVATE_TOKEN` | _(unset)_ |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Path inside the container to the App's private key file, such as a read-only mount | _(unset)_ |
@@ -104,7 +104,7 @@ Keep the container's default user, UID 12021. Under another user, Renovate canno
 
 ## Security
 
-The image opens no port and runs no web server unless `METRICS_LISTEN_ADDR` is set. That listener serves only `/metrics` and `/healthz`, with no login, so keep it on your network. The `run` command talks to the scheduler through a Unix socket in `/tmp`. Only the container's own user can open it, and only from inside the container. The container runs as Renovate's non-root user, UID 12021.
+The image opens no port and runs no web server unless `METRICS_LISTEN_ADDR` is set. That listener serves only `/metrics`, `/healthz` and `/readyz`, with no login, so keep it on your network. The `run` command talks to the scheduler through a Unix socket in `/tmp`. Only the container's own user can open it, and only from inside the container. The container runs as Renovate's non-root user, UID 12021.
 
 The scheduler never logs your platform token, a GitHub App token or the App's private key. A `run` command sends its environment, which can include the token, to the scheduler through that socket only. Renovate starts from a list of arguments, with no shell. The image removes the `docker` command-line tool from Renovate's base image, so Renovate's `binarySource=docker` mode is not supported. [Security](docs/hardening.md) lists what the image contains.
 

@@ -4,7 +4,7 @@ This page covers what the container accepts, where it writes and what the image 
 
 ## What the container accepts
 
-The image opens no port and runs no web server unless `METRICS_LISTEN_ADDR` is set. That listener serves only `GET /metrics` and `GET /healthz`, answers any other path with 404 and any other method with 405, and has no login, so keep it on your network. It cuts off a client that takes over 10 seconds to send its request or 30 seconds to read the answer.
+The image opens no port and runs no web server unless `METRICS_LISTEN_ADDR` is set. That listener serves only `GET /metrics`, `GET /healthz` and `GET /readyz`, answers any other path with 404 and any other method with 405, and has no login, so keep it on your network. It cuts off a client that takes over 10 seconds to send its request or 30 seconds to read the answer.
 
 The only way to start a run from outside the scheduler is a `docker exec` of the `run` command, which talks to the scheduler through a socket at `/tmp/docker-renovate-scheduler/trigger.sock`, in a directory only the container's own user can open. The server checks the user of every connection, so a `run` from another user, root included, is refused: run `docker exec --user` with the container's user.
 
@@ -36,12 +36,14 @@ A read-only root filesystem is not supported, because Renovate installs the tool
 | renovate/renovate, the runtime base | [Docker Hub](https://hub.docker.com/r/renovate/renovate) |
 | golang, the builder stage only | [Docker Hub](https://hub.docker.com/_/golang) |
 | [`github.com/cplieger/go/filesafe`](https://github.com/cplieger/go/tree/main/filesafe) | the write check on the base directory |
-| [`github.com/cplieger/go/envx`](https://github.com/cplieger/go/tree/main/envx) | reading environment variables |
+| [`github.com/cplieger/go/envx/v3`](https://github.com/cplieger/go/tree/main/envx) | reading environment variables |
 | [`github.com/cplieger/go/health/v2`](https://github.com/cplieger/go/tree/main/health) | the health verdict, its health file for the healthcheck, and the `/healthz` answer |
-| [`github.com/cplieger/go/httpserver`](https://github.com/cplieger/go/tree/main/httpserver) | the optional metrics listener's routes, timeouts, panic recovery, access log and shutdown |
+| [`github.com/cplieger/go/httpserver/v3`](https://github.com/cplieger/go/tree/main/httpserver) | the optional metrics listener's routes, timeouts, panic recovery, access log and shutdown |
 | [`github.com/cplieger/go/measure/v2`](https://github.com/cplieger/go/tree/main/measure) | the optional metrics page |
-| [`github.com/cplieger/forgeapi`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and redacting and capping GitHub's error text before it is logged |
-| [`github.com/cplieger/go/scheduler`](https://github.com/cplieger/go/tree/main/scheduler) | interval parsing, the run loop, the command runner and the socket queue |
+| [`github.com/cplieger/forgeapi/v3`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and redacting and capping GitHub's error text before it is logged |
+| [`github.com/cplieger/go/masked`](https://github.com/cplieger/go/tree/main/masked) | holding the proxy password so that no log line or formatted value shows it |
+| [`github.com/cplieger/go/ownersock`](https://github.com/cplieger/go/tree/main/ownersock) | binding the trigger socket so that only the scheduler's own user can reach it |
+| [`github.com/cplieger/go/scheduler/v3`](https://github.com/cplieger/go/tree/main/scheduler) | interval parsing, the run loop, the command runner and the socket queue |
 | [`github.com/cplieger/go/slogx`](https://github.com/cplieger/go/tree/main/slogx) | the logging setup, logfmt with UTC times |
 
 [Renovate](https://github.com/renovatebot/renovate) keeps these up to date, and each is pinned by digest or version. The image also carries a Go toolchain installed for every user. Another user still needs the writable cache settings in [Running as another user](configuration.md#running-as-another-user) before Renovate can update Go modules.

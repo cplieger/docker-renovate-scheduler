@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cplieger/go/scheduler/v2"
+	"github.com/cplieger/go/scheduler/v3"
 )
 
 const (

@@ -8,14 +8,15 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v2"
-	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 )
 
 var errContainmentLost = errors.New("renovate run process group survived the kill sweep")
@@ -60,7 +61,10 @@ type daemon struct {
 	// installationID is the installation last resolved, which only the
 	// executor reads and writes.
 	installationID int64
-	halted         bool
+	// ready is /readyz's verdict: set once the base directory is verified and
+	// the trigger socket bound, cleared for good when shutdown starts.
+	ready  atomic.Bool
+	halted bool
 }
 
 // newTokenSource is a seam so a test can answer runDaemon's token requests in
@@ -134,9 +138,10 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 		installationID: installationID,
 		fatal:          make(chan error, 1),
 	}
+	d.ready.Store(true)
 	// /healthz reads the daemon's own lease, the one its rate-limit wait
 	// refreshes on, so the two cannot disagree.
-	stopOps, err := serveOps(ctx, metricsListenAddr(), allowedHosts(), reg, newHealthz(st, d.lease))
+	stopOps, err := serveOps(ctx, metricsListenAddr(), allowedHosts(), reg, newHealthz(st, d.lease), newReadyz(&d.ready))
 	if err != nil {
 		slog.Error("cannot start the ops listener", "error", err)
 		_ = ln.Close()
@@ -199,6 +204,7 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 		abort(fatalErr)
 	}
 	slog.Info("shutting down", "cause", context.Cause(ctx))
+	d.ready.Store(false)
 	d.status.BeginDrain()
 
 	_ = ln.Close()

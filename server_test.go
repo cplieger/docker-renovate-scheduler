@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v2"
-	"github.com/cplieger/go/scheduler/v2/trigger"
+	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx/capture"
 )
 

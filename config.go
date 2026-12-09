@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cplieger/go/envx/v2"
+	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/filesafe"
-	"github.com/cplieger/go/httpserver/v2"
-	"github.com/cplieger/go/scheduler/v2"
+	"github.com/cplieger/go/httpserver/v3"
+	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/slogx"
 )
 
@@ -88,7 +88,7 @@ func baseDirForEnv(env []string) string {
 
 func loadInterval() (interval time.Duration, scheduleEnabled bool) {
 	s := scheduler.ParseInterval(os.Getenv("RUN_INTERVAL"), defaultInterval,
-		scheduler.WithName("RUN_INTERVAL"), scheduler.WithRedactedValue(true))
+		scheduler.WithName("RUN_INTERVAL"))
 	return s.Interval, s.Mode == scheduler.ModeBuiltin
 }
 
@@ -96,8 +96,8 @@ func loadRunTimeout() time.Duration {
 	d, ok, err := envx.DurationStrict("RUN_TIMEOUT")
 	switch {
 	case err != nil:
-		// envx quotes a malformed value in its error and in envx.Duration's
-		// warning; a miswired RUN_TIMEOUT can hold a credential.
+		// The warning names the setting and the default it applied, never the
+		// value: a miswired RUN_TIMEOUT can hold a credential.
 		slog.Warn("cannot parse RUN_TIMEOUT, using default", "default", defaultRunTimeout)
 		return defaultRunTimeout
 	case !ok:
