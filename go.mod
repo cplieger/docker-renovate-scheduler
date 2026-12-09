@@ -3,7 +3,7 @@ module github.com/cplieger/docker-renovate-scheduler
 go 1.27.5
 
 require (
-	github.com/cplieger/forgeapi/v3 v3.0.0-dev.14
+	github.com/cplieger/forgeapi/v3 v3.0.0-dev.15
 	github.com/cplieger/go/envx/v2 v2.0.0-dev.3
 	github.com/cplieger/go/filesafe v1.3.0-dev.1
 	github.com/cplieger/go/health/v2 v2.1.0-dev.1
@@ -23,5 +23,5 @@ require (
 	github.com/cplieger/go/pathinside v1.1.0 // indirect
 	github.com/cplieger/go/ssrf v1.1.0 // indirect
 	github.com/cplieger/go/urlform v1.2.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 )
