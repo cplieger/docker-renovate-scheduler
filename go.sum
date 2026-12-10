@@ -26,8 +26,8 @@ github.com/cplieger/go/ownersock v1.1.0-dev.4 h1:5ahaRwkbOtgFG1u7Yy+RAK3CR7HqhN7
 github.com/cplieger/go/ownersock v1.1.0-dev.4/go.mod h1:bnxI026Y2Zs175Dkt5byZoK/SsdVw3V8muiHbiTl5kw=
 github.com/cplieger/go/pathinside v1.2.0-dev.3 h1:J/2fx3j70wYzBXrcNhYEnoCyQRaiHLxz8jUeviJiI5E=
 github.com/cplieger/go/pathinside v1.2.0-dev.3/go.mod h1:0AeBErC3Me8BEO7YqL+B1pwMUnhcmB2/PM1fWRz/6w0=
-github.com/cplieger/go/scheduler/v3 v3.0.0-dev.3 h1:muRhr5pGOf+BxdPZabq4d9GWsve8CLzGkPM1RWKC4Ks=
-github.com/cplieger/go/scheduler/v3 v3.0.0-dev.3/go.mod h1:bnNfP+AKxj/Gr29qLWi9DYyLnO9af2R8Rl2U4oVT3fo=
+github.com/cplieger/go/scheduler/v3 v3.0.0-dev.4 h1:OS5xFG0n/2iXu3IOKMsZF5rrBt2WZUd1X1rB0BieOjc=
+github.com/cplieger/go/scheduler/v3 v3.0.0-dev.4/go.mod h1:kJq5BDQUCGV68DNvbvYD+GsuuvNMUKVOzlLPs5S4QLw=
 github.com/cplieger/go/slogx v1.2.0-dev.2 h1:0BPj0opJivX4RaLE7nTSFf1V44rEa2bfNOXakIzxRyw=
 github.com/cplieger/go/slogx v1.2.0-dev.2/go.mod h1:r0VpGqAAjjlX2zGtTlXxeA5LAku/UX0sKonsSUmTlYs=
 github.com/cplieger/go/ssrf v1.1.0 h1:gyP7pYm1415RkHmIdod1YCvuX+I1xD1dXiRa8tvz8Bg=

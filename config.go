@@ -87,8 +87,10 @@ func baseDirForEnv(env []string) string {
 }
 
 func loadInterval() (interval time.Duration, scheduleEnabled bool) {
+	// RunLoop's own floor, so the lease and startupDue use the interval it runs.
+	floor, _ := scheduler.Scheduled(0).Every()
 	s := scheduler.ParseInterval(os.Getenv("RUN_INTERVAL"), defaultInterval,
-		scheduler.WithName("RUN_INTERVAL"))
+		scheduler.WithName("RUN_INTERVAL"), scheduler.WithBounds(floor, 0))
 	return s.Interval, s.Mode == scheduler.ModeBuiltin
 }
 

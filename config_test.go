@@ -26,6 +26,7 @@ func TestLoadInterval(t *testing.T) {
 	}{
 		{"duration", "30m", 30 * time.Minute, true},
 		{"hour duration", "1h", time.Hour, true},
+		{"sub-second raised to 1s", "500ms", time.Second, true},
 		{"off", "off", defaultInterval, false},
 		{"off uppercase", "OFF", defaultInterval, false},
 		{"disabled", "disabled", defaultInterval, false},

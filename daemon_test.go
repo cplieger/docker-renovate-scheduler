@@ -751,7 +751,7 @@ func TestStartTicker_FiresStartupThenInterval(t *testing.T) {
 	d, cancel, execDone := newTestDaemon(t, recordingRunner("true", nil))
 
 	ctx, stop := context.WithCancel(t.Context())
-	tickerDone := startTicker(ctx, d, 15*time.Millisecond, true, 0)
+	tickerDone := startTicker(ctx, d, time.Second, true, time.Time{}, true)
 
 	waitFor(t, 5*time.Second, func() bool {
 		return len(startTriggers(rec)) >= 2
@@ -771,16 +771,19 @@ func TestStartTicker_FiresStartupThenInterval(t *testing.T) {
 	}
 }
 
-func TestStartTicker_StampBecomingDueBeforeSetupFiresStartup(t *testing.T) {
+// TestStartTicker_StartupDueAgreesWithRunLoopAtTheBoundary pins startupDue to
+// RunLoop's own first wait: a last run a whole interval old fires at once as
+// startup, one a millisecond younger waits that millisecond as interval.
+func TestStartTicker_StartupDueAgreesWithRunLoopAtTheBoundary(t *testing.T) {
 	const interval = time.Hour
 	tests := []struct {
 		name        string
-		remaining   time.Duration
+		age         time.Duration
 		wantWait    time.Duration
 		wantTrigger string
 	}{
-		{name: "read_just_before_boundary", remaining: time.Millisecond, wantWait: time.Millisecond, wantTrigger: "interval"},
-		{name: "read_at_or_after_boundary", remaining: 0, wantWait: 0, wantTrigger: "startup"},
+		{name: "just_before_boundary", age: interval - time.Millisecond, wantWait: time.Millisecond, wantTrigger: "interval"},
+		{name: "at_boundary", age: interval, wantWait: 0, wantTrigger: "startup"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -789,15 +792,16 @@ func TestStartTicker_StampBecomingDueBeforeSetupFiresStartup(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				start := time.Now()
+				last := start.Add(-tt.age)
 
-				done := startTicker(ctx, d, interval, true, tt.remaining)
+				done := startTicker(ctx, d, interval, true, last, startupDue(last, interval))
 
 				j := <-d.queue.Jobs()
 				if waited := time.Since(start); waited != tt.wantWait {
-					t.Errorf("startTicker(remaining=%v) fired the first run after %v, want %v", tt.remaining, waited, tt.wantWait)
+					t.Errorf("startTicker(last=now-%v) fired the first run after %v, want %v", tt.age, waited, tt.wantWait)
 				}
 				if j.Trigger != tt.wantTrigger {
-					t.Errorf("startTicker(remaining=%v) first trigger = %q, want %q", tt.remaining, j.Trigger, tt.wantTrigger)
+					t.Errorf("startTicker(last=now-%v) first trigger = %q, want %q", tt.age, j.Trigger, tt.wantTrigger)
 				}
 				j.Finish(trigger.Result{OK: true})
 				cancel()
@@ -812,7 +816,7 @@ func TestStartTicker_StampBecomingDueBeforeSetupFiresStartup(t *testing.T) {
 func TestStartTicker_DisabledInExternalMode(t *testing.T) {
 	t.Parallel()
 	d := &daemon{queue: trigger.NewQueue[runPayload](4)}
-	done := startTicker(t.Context(), d, time.Millisecond, false, 0)
+	done := startTicker(t.Context(), d, time.Second, false, time.Time{}, false)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -1117,7 +1121,7 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 	var runErr error
 	go func() {
 		defer close(done)
-		runErr = d.run(ctx, ln, sock, time.Hour, false, 0)
+		runErr = d.run(ctx, ln, sock, time.Hour, false, time.Time{})
 	}()
 	// A mid-test Fatal must not leak the daemon fixture: cancel, release the
 	// gated run, and wait for the daemon before later cleanups remove the
@@ -1220,7 +1224,7 @@ func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
 	var runErr error
 	go func() {
 		defer close(done)
-		runErr = d.run(ctx, ln, sock, time.Hour, false, 0)
+		runErr = d.run(ctx, ln, sock, time.Hour, false, time.Time{})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -1251,16 +1255,16 @@ func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
 // TestStartTicker_ReportsTheNextRun pins next_run_timestamp_seconds, which the
 // Next run tile reads: a due startup run serves now while it runs, then each
 // arm of the interval loop serves the time its run starts, and a run that is
-// not due serves the loop's first arm.
+// not due serves the loop's first arm. age 0 means no run on record.
 func TestStartTicker_ReportsTheNextRun(t *testing.T) {
 	const interval = time.Hour
 	for _, tt := range []struct {
 		name               string
-		remaining          time.Duration
+		age                time.Duration
 		armed, afterOneRun time.Duration
 	}{
-		{name: "startup due", remaining: 0, armed: interval, afterOneRun: 2 * interval},
-		{name: "startup not due", remaining: 30 * time.Minute, armed: 30 * time.Minute, afterOneRun: 30*time.Minute + interval},
+		{name: "startup due", age: 0, armed: interval, afterOneRun: 2 * interval},
+		{name: "startup not due", age: 30 * time.Minute, armed: 30 * time.Minute, afterOneRun: 30*time.Minute + interval},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1270,9 +1274,14 @@ func TestStartTicker_ReportsTheNextRun(t *testing.T) {
 				next := func() float64 { return series(t, reg)[seriesKey("next_run_timestamp_seconds")] }
 				ctx, cancel := context.WithCancel(t.Context())
 				t0 := time.Now()
+				var last time.Time
+				if tt.age > 0 {
+					last = t0.Add(-tt.age)
+				}
+				due := startupDue(last, interval)
 
-				done := startTicker(ctx, d, interval, true, tt.remaining)
-				if tt.remaining == 0 {
+				done := startTicker(ctx, d, interval, true, last, due)
+				if due {
 					j := <-d.queue.Jobs()
 					if got, want := next(), float64(t0.Unix()); got != want {
 						t.Errorf("next_run_timestamp_seconds while the startup run runs = %v, want now %v", got, want)

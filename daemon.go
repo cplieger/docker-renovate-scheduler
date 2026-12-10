@@ -24,6 +24,9 @@ var errContainmentLost = errors.New("renovate run process group survived the kil
 const (
 	containmentLostReason = "failed: run process group survived the kill sweep; scheduler halting"
 	queueCapacity         = 16
+	// The built-in schedule's trigger names; docs/monitoring.md publishes them.
+	triggerStartup  = "startup"
+	triggerInterval = "interval"
 	// failureGrace is how long runs may keep failing in a way a platform outage
 	// causes before one fails: past the median GitHub incident (about 80 min in
 	// its 2024-2026 availability reports) and Renovate's 2-hour lockfile-error
@@ -106,10 +109,7 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	runTimeout := loadRunTimeout()
 
 	stamp := scheduler.NewStamp(stampPath())
-	var remaining time.Duration
-	if scheduleEnabled {
-		remaining = stamp.Remaining(interval, time.Now(), scheduler.RetryFailed)
-	}
+	last := stamp.LastRun(scheduler.RetryFailed)
 
 	logAuthMode(app)
 	var installationID int64
@@ -149,11 +149,13 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	}
 	defer stopOps()
 
-	return d.run(ctx, ln, socketPath, interval, scheduleEnabled, remaining)
+	return d.run(ctx, ln, socketPath, interval, scheduleEnabled, last)
 }
 
-func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, remaining time.Duration) error {
-	due := remaining == 0
+// run serves until ctx ends; last is stamp.LastRun(scheduler.RetryFailed):
+// zero for no good scheduled run, now for one dated in the future.
+func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last time.Time) error {
+	due := startupDue(last, interval)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, abort := context.WithCancelCause(ctx)
@@ -181,7 +183,7 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 	served := make(chan struct{})
 	go func() { defer close(served); _ = srv.Serve(ctx, ln) }()
 
-	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, remaining)
+	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, last, due)
 
 	if scheduleEnabled {
 		slog.Info("container started", "mode", "built-in", "interval", interval,
@@ -232,27 +234,35 @@ func daemonStopped(err error) error {
 	return err
 }
 
-func startTicker(ctx context.Context, d *daemon, interval time.Duration, enabled bool, remaining time.Duration) <-chan struct{} {
+// startupDue reports whether the stamp is due at boot: no good scheduled run
+// on record, or the last one a whole interval old.
+func startupDue(last time.Time, interval time.Duration) bool {
+	return last.IsZero() || time.Since(last) >= interval
+}
+
+// startTicker runs the built-in schedule from last, labelling its first run
+// startup when due says RunLoop starts it at once.
+func startTicker(ctx context.Context, d *daemon, interval time.Duration, enabled bool, last time.Time, due bool) <-chan struct{} {
 	done := make(chan struct{})
 	if !enabled {
 		close(done)
 		return done
 	}
+	trig := triggerInterval
+	if due {
+		trig = triggerStartup
+	}
 	go func() {
 		defer close(done)
-		if remaining == 0 {
-			d.metrics.setNextRun(time.Now())
-			d.tick("startup")
-		}
 		scheduler.RunLoop(ctx, func(context.Context) {
-			d.tick("interval")
+			d.tick(trig)
+			trig = triggerInterval
 		}, scheduler.LoopOptions{
-			Interval:    interval,
-			FireOnStart: false,
-			// Phase the first tick from the recorded previous run, so a
-			// restart neither adds a run nor delays the cadence.
-			FirstDelay: remaining,
-			Scheduled:  d.metrics.setNextRun,
+			Cadence: scheduler.Scheduled(interval),
+			// No Jitter: the first run must come one interval after last, the
+			// instant startupDue tests.
+			Last:      last,
+			Scheduled: d.metrics.setNextRun,
 		})
 	}()
 	return done
@@ -660,7 +670,7 @@ func failureReason(outcome runOutcome, timeout time.Duration, tokenCapped bool) 
 // startup-fire decision. Triggered runs are scoped to their own repos and
 // environment, so they never answer the full-pass freshness question.
 func (d *daemon) recordScheduled(trig string, ok bool) {
-	if trig != "startup" && trig != "interval" {
+	if trig != triggerStartup && trig != triggerInterval {
 		return
 	}
 	if err := d.stamp.Record(ok); err != nil {
