@@ -20,7 +20,7 @@ require (
 	github.com/cplieger/go/errcode v1.0.0-dev.4 // indirect
 	github.com/cplieger/go/httpcache v1.2.0-dev.2 // indirect
 	github.com/cplieger/go/httpclient v1.2.0 // indirect
-	github.com/cplieger/go/httpclient/v2 v2.0.0-dev.3 // indirect
+	github.com/cplieger/go/httpclient/v2 v2.0.0-dev.4 // indirect
 	github.com/cplieger/go/jsonx v1.2.0-dev.2 // indirect
 	github.com/cplieger/go/pathinside v1.2.0-dev.3 // indirect
 	github.com/cplieger/go/ssrf v1.1.0 // indirect
