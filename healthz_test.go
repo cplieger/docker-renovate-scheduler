@@ -478,7 +478,7 @@ func TestDaemonRunClearsReadyzAtShutdownStart(t *testing.T) {
 	t.Cleanup(stop)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, 0) }()
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
 	t.Cleanup(func() {
 		cancel()
 		release()

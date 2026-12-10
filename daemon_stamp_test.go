@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cplieger/go/scheduler/v3"
+	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx/capture"
 )
 
@@ -83,6 +85,57 @@ func TestRunDaemon_PhasesFirstIntervalFromLastSuccessfulRun(t *testing.T) {
 	if elapsed >= 5*time.Second {
 		t.Errorf("first interval run started %v after boot, want under 5s for a record aged 9s of a 10s interval", elapsed)
 	}
+}
+
+// TestStartTicker_RestartAfterAGoodRunKeepsTheCadence proves the README's
+// restart promise: a schedule restarted two hours after a good run starts no
+// run of its own, and its next run comes when the old schedule's would have.
+func TestStartTicker_RestartAfterAGoodRunKeepsTheCadence(t *testing.T) {
+	const interval = 6 * time.Hour
+	synctest.Test(t, func(t *testing.T) {
+		d, _ := newBareDaemon(t, nil)
+		t0 := time.Now()
+
+		ctx, stop := context.WithCancel(t.Context())
+		done := startTicker(ctx, d, interval, true, time.Time{}, true)
+		j := <-d.queue.Jobs()
+		d.recordScheduled(j.Trigger, true)
+		j.Finish(trigger.Result{OK: true})
+		time.Sleep(2 * time.Hour)
+		stop()
+		<-done
+
+		last := d.stamp.LastRun(scheduler.RetryFailed)
+		if !last.Equal(t0) {
+			t.Fatalf("LastRun after the good run = %v, want %v", last, t0)
+		}
+		due := startupDue(last, interval)
+		if due {
+			t.Error("startupDue 2h after a good run = true, want false")
+		}
+		ctx, stop = context.WithCancel(t.Context())
+		defer stop()
+		done = startTicker(ctx, d, interval, true, last, due)
+
+		time.Sleep(interval - 2*time.Hour - time.Second)
+		synctest.Wait()
+		select {
+		case j := <-d.queue.Jobs():
+			t.Errorf("a %q run started within %v of the good run, want none before %v", j.Trigger, time.Since(t0), interval)
+			j.Finish(trigger.Result{OK: true})
+		default:
+		}
+		j = <-d.queue.Jobs()
+		if got := time.Since(t0); got != interval {
+			t.Errorf("first run after the restart started %v after the good run, want %v", got, interval)
+		}
+		if j.Trigger != "interval" {
+			t.Errorf("first run after the restart trigger = %q, want interval", j.Trigger)
+		}
+		j.Finish(trigger.Result{OK: true})
+		stop()
+		<-done
+	})
 }
 
 // assertStartupRunFires boots the daemon and requires a due boot: unhealthy
