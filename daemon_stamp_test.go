@@ -37,6 +37,7 @@ func TestRunDaemon_ConditionalStartupRun(t *testing.T) {
 		{"fresh success skips the startup run", "ok", time.Hour, false},
 		{"fresh failure fires the startup run", "failed", time.Hour, true},
 		{"stale success fires the startup run", "ok", 7 * time.Hour, true},
+		{"future-dated success skips the startup run", "ok", -time.Hour, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

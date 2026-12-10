@@ -152,8 +152,8 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	return d.run(ctx, ln, socketPath, interval, scheduleEnabled, last)
 }
 
-// run serves until ctx ends; last is the end of the last good scheduled run,
-// zero for none.
+// run serves until ctx ends; last is stamp.LastRun(scheduler.RetryFailed):
+// zero for no good scheduled run, now for one dated in the future.
 func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last time.Time) error {
 	due := startupDue(last, interval)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -190,8 +190,9 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 			"timeout", d.timeout, "base_dir", baseDir(), "socket", socketPath,
 			"startup_run", due)
 		if !due {
+			rec, _ := d.stamp.Last()
 			slog.Info("startup run skipped: the last scheduled run succeeded within the interval",
-				"last_success", last, "interval", interval)
+				"last_success", rec.Time, "interval", interval)
 		}
 	} else {
 		slog.Info("container started", "mode", "external",
@@ -233,8 +234,8 @@ func daemonStopped(err error) error {
 	return err
 }
 
-// startupDue reports whether the schedule's first run starts at once: no good
-// scheduled run on record, or the last one a whole interval old.
+// startupDue reports whether the stamp is due at boot: no good scheduled run
+// on record, or the last one a whole interval old.
 func startupDue(last time.Time, interval time.Duration) bool {
 	return last.IsZero() || time.Since(last) >= interval
 }
@@ -258,8 +259,8 @@ func startTicker(ctx context.Context, d *daemon, interval time.Duration, enabled
 			trig = triggerInterval
 		}, scheduler.LoopOptions{
 			Cadence: scheduler.Scheduled(interval),
-			// No Jitter: startupDue matches RunLoop's first wait only
-			// unjittered, and the first run must come one interval after last.
+			// No Jitter: the first run must come one interval after last, the
+			// instant startupDue tests.
 			Last:      last,
 			Scheduled: d.metrics.setNextRun,
 		})
