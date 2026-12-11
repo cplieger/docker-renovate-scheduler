@@ -5,10 +5,15 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cplieger/go/measure/v3"
+	"github.com/cplieger/go/scheduler/v3"
 )
 
 const (
@@ -252,6 +257,92 @@ func dashboardRow(t *testing.T, d *dashboard, title string) *layoutNode {
 	}
 	t.Fatalf("%s has no row titled %q", dashboardFile, title)
 	return nil
+}
+
+// promqlWords are the PromQL keywords, offset included, and the functions a
+// query may use; every other identifier in an expression is a series name.
+var promqlWords = []string{
+	"and", "or", "unless", "on", "ignoring", "group_left", "group_right", "by", "without", "bool", "offset",
+	"sum", "min", "max", "avg", "count", "absent", "time", "rate", "increase", "changes", "resets",
+	"min_over_time", "max_over_time", "avg_over_time", "sum_over_time", "count_over_time",
+	"last_over_time", "present_over_time", "absent_over_time",
+}
+
+var (
+	selectorRe     = regexp.MustCompile(`([a-zA-Z_:][a-zA-Z0-9_:]*)\s*\{([^}]*)\}`)
+	matcherNameRe  = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)`)
+	labelMatcherRe = regexp.MustCompile(`\{[^}]*\}`)
+	groupingRe     = regexp.MustCompile(`\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)`)
+	promRangeRe    = regexp.MustCompile(`\[[^\]]*\]`)
+	identRe        = regexp.MustCompile(`[a-zA-Z_:][a-zA-Z0-9_:]*`)
+)
+
+// seriesNames returns the series an expression reads.
+func seriesNames(expr string) []string {
+	expr = labelMatcherRe.ReplaceAllString(expr, " ")
+	expr = groupingRe.ReplaceAllString(expr, " ")
+	expr = promRangeRe.ReplaceAllString(expr, " ")
+	var names []string
+	for _, word := range identRe.FindAllString(expr, -1) {
+		if !slices.Contains(promqlWords, word) && !slices.Contains(names, word) {
+			names = append(names, word)
+		}
+	}
+	return names
+}
+
+// quotesAName reports whether the selector text names a label or series in
+// quotes, which PromQL accepts and matcherNameRe cannot read: a string there
+// follows no matcher operator.
+func quotesAName(sel string) bool {
+	for i := 0; i < len(sel); i++ {
+		if c := sel[i]; c == '"' || c == '\'' || c == '`' {
+			before := strings.TrimRight(sel[:i], " \t\r\n")
+			if !strings.HasSuffix(before, "=") && !strings.HasSuffix(before, "~") {
+				return true
+			}
+			i = skipString(sel, i) - 1
+		}
+	}
+	return false
+}
+
+// exportedFamilies builds the registry runDaemon serves, and runs one complete
+// run of each scope through it, because a labelled family writes nothing
+// before its first sample. It returns each family's label names.
+func exportedFamilies(t *testing.T) map[string][]string {
+	t.Helper()
+	dir := t.TempDir()
+	reg, m := newMetricsRegistry("built-in", "token", scheduler.NewStamp(filepath.Join(dir, "completed")), time.Hour)
+	now := time.Now()
+	for _, scope := range runScopes {
+		m.observe(scope, runVerdict{result: resultComplete, ok: true}, time.Second, now, time.Time{})
+	}
+	return familyLabels(t, reg)
+}
+
+func familyLabels(t *testing.T, reg *measure.Registry) map[string][]string {
+	t.Helper()
+	families, err := reg.Gather(t.Context())
+	if err != nil {
+		t.Fatalf("Gather = %v", err)
+	}
+	labels := make(map[string][]string, len(families))
+	for _, f := range families {
+		if len(f.Samples) == 0 {
+			t.Errorf("%s has no sample after a run of each scope, so a query over it sees nothing", f.Name)
+		}
+		var names []string
+		for _, s := range f.Samples {
+			for _, l := range s.Labels {
+				if !slices.Contains(names, l.Name) {
+					names = append(names, l.Name)
+				}
+			}
+		}
+		labels[f.Name] = names
+	}
+	return labels
 }
 
 var (

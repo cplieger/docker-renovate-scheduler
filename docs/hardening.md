@@ -39,7 +39,7 @@ A read-only root filesystem is not supported, because Renovate installs the tool
 | [`github.com/cplieger/go/envx/v3`](https://github.com/cplieger/go/tree/main/envx) | reading environment variables |
 | [`github.com/cplieger/go/health/v2`](https://github.com/cplieger/go/tree/main/health) | the health verdict, its health file for the healthcheck, and the `/healthz` answer |
 | [`github.com/cplieger/go/httpserver/v3`](https://github.com/cplieger/go/tree/main/httpserver) | the optional metrics listener's routes, timeouts, panic recovery, access log and shutdown |
-| [`github.com/cplieger/go/measure/v2`](https://github.com/cplieger/go/tree/main/measure) | the optional metrics page |
+| [`github.com/cplieger/go/measure/v3`](https://github.com/cplieger/go/tree/main/measure) | the optional metrics page |
 | [`github.com/cplieger/forgeapi/v3`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and redacting and capping GitHub's error text before it is logged |
 | [`github.com/cplieger/go/masked`](https://github.com/cplieger/go/tree/main/masked) | holding the proxy password so that no log line or formatted value shows it |
 | [`github.com/cplieger/go/ownersock`](https://github.com/cplieger/go/tree/main/ownersock) | binding the trigger socket so that only the scheduler's own user can reach it |
