@@ -42,7 +42,7 @@ Set these three settings on the container:
 
 - `GITHUB_APP_ID`, the App ID from the App's settings page.
 - `GITHUB_APP_PRIVATE_KEY_FILE`, the path inside the container to the App's private key, the `.pem` file GitHub generates. Mount it read-only, as a Docker secret or a bind mount, readable by the container's user. The scheduler reads the key from this file only. Putting the key itself in `GITHUB_APP_PRIVATE_KEY` stops the container at start.
-- `GITHUB_APP_INSTALLATION_ID`, optional. When unset, the first run looks up the App's installations and uses the only one. With more than one, that run fails and its log line lists them, so set the ID.
+- `GITHUB_APP_INSTALLATION_ID`, optional. When unset, the first run looks up the App's installations and uses the only one. With more than one, that run fails and its log line says how many there are, so set the ID.
 
 ```yaml
     environment:
@@ -56,7 +56,7 @@ Set these three settings on the container:
 
 Before each run, the scheduler signs a short-lived token with the private key and exchanges it at GitHub's REST API for an installation token. That run's Renovate gets it as `RENOVATE_TOKEN`. It replaces any `RENOVATE_TOKEN` set on the container or passed with `docker exec -e`. It also wins over a token in `config.js`, because Renovate prefers environment variables to its config file.
 
-A request that fails with a server error is retried with growing waits, up to four attempts, the last ending within two minutes. When GitHub keeps failing or does not answer, the run is skipped with a warning until that has lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
+A request that never reached GitHub, such as a refused connection, is retried with growing waits, up to four attempts, the last ending within two minutes. A request that may have reached GitHub is sent once per run, so a server error or a dropped connection skips that run rather than risk minting a second token. When GitHub keeps failing, answers in a way that settles nothing or does not answer, the run is skipped with a warning until that has lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
 
 When GitHub rate-limits the request, the run is delayed instead: the scheduler logs `renovate run delayed: github app token rate-limited`, asks GitHub again once the wait GitHub asked for has passed, or after 1 minute, doubling up to 15, when GitHub named none, and starts Renovate when a token arrives. Runs queued behind it wait their turn. The delay is not a failure: when no failure came before it, a failure after it counts from the end of the wait. A shutdown during the wait cancels the run.
 
@@ -66,7 +66,7 @@ A suspension lifted on GitHub is picked up by the first run after the wait, with
 
 The token requests go through the proxy in `https_proxy` (or `HTTPS_PROXY`), unless `no_proxy` (or `NO_PROXY`) exempts `api.github.com`, by that name, by `github.com` or with `*`. When both spellings of `HTTPS_PROXY` or `NO_PROXY` are set, they must hold the same value, because Renovate reads the upper-case one and the scheduler reads the lower-case one. An empty lower-case one counts as unset. Two that differ, an empty upper-case one included, stop the container at start with `github app configuration invalid` and an error naming both variables, never their values. `http_proxy` (or `HTTP_PROXY`) is checked at start but not used, because every token request is HTTPS. The proxy may sit on a private address. A proxy URL may carry a user and password, which no log line or error quotes.
 
-A proxy with no port is reached on its scheme's default: 80 for `http`, 443 for `https`, 1080 for `socks5` and `socks5h`. A proxy value must be a full `http://`, `https://`, `socks5://` or `socks5h://` URL with a host, a port from 1 to 65535 or none, and nothing after it but an optional `/`. Any other value, a bare `host:port` included, stops the container at start with `github app configuration invalid` and an error naming the variable and the rule it breaks, such as `no_scheme`, never the value. Renovate reads the same variables for its own requests.
+A proxy with no port is reached on its scheme's default: 80 for `http`, 443 for `https`, 1080 for `socks5`. A `socks5h://` proxy in `HTTPS_PROXY` or `https_proxy` stops the container at start with an error naming the variable, since the token requests refuse that scheme: use `socks5://`. A proxy value must be a full `http://`, `https://` or `socks5://` URL with a host, a port from 1 to 65535 or none, and nothing after it but an optional `/`. Any other value, a bare `host:port` included, stops the container at start with `github app configuration invalid` and an error naming the variable and the rule it breaks, such as `no_scheme`, never the value. Renovate reads the same variables for its own requests.
 
 The settings are checked at start. The container stops with `github app configuration invalid` when the key file is missing or unreadable, when it holds no RSA private key of at least 2048 bits, or when only one of the two required settings is set. It also stops when `GITHUB_APP_PRIVATE_KEY_FILE` holds the key itself instead of a path.
 

@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/ownersock"
@@ -47,6 +48,7 @@ type daemon struct {
 	completed *scheduler.Stamp
 	metrics   *runMetrics
 	tokens    *creds.AppSource // nil: Renovate uses its own RENOVATE_TOKEN
+	app       *appConfig       // the settings tokens was built from, to rebuild it after a reinstall
 	newCmd    scheduler.CommandRunner
 	runOnce   func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult
 	now       func() time.Time // a run's start time
@@ -129,6 +131,7 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 		completed:      completed,
 		metrics:        metrics,
 		tokens:         tokens,
+		app:            app,
 		newCmd:         newCmd,
 		runOnce:        runRenovateOnce,
 		now:            time.Now,
@@ -584,11 +587,22 @@ func (d *daemon) authorize(ctx context.Context, shutdown <-chan struct{}, j *tri
 
 // runToken mints the run's token and answers it with the run timeout that
 // ends before it does, then logs the installation it was minted for when that
-// differs from the last one, such as a reinstall's. The ID is read after the
-// mint because a mint after a refusal can look the installation up again.
+// differs from the last one, such as a reinstall's; the ID is read after the
+// mint, which is what looks the installation up. A source a reinstall ended
+// is rebuilt once from d.app and minted on again; only the executor calls
+// runToken, so the swap takes no lock.
 func (d *daemon) runToken(ctx context.Context) (creds.InstallationToken, time.Duration, error) {
 	asked := time.Now()
 	tok, err := d.tokens.Mint(ctx)
+	if fe, ok := errors.AsType[*forgeapi.Error](err); ok && fe.Code == forgeapi.CodeCredentialChanged {
+		rebuilt, buildErr := newTokenSource(d.app)
+		if buildErr != nil {
+			return creds.InstallationToken{}, 0, buildErr
+		}
+		d.tokens = rebuilt
+		asked = time.Now()
+		tok, err = d.tokens.Mint(ctx)
+	}
 	if err != nil {
 		return creds.InstallationToken{}, 0, err
 	}

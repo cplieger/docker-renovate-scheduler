@@ -37,7 +37,8 @@ const (
 	// githubAPIHost is where forgeapi sends github.com's token requests.
 	githubAPIHost   = "api.github.com"
 	maxKeyFileBytes = 64 << 10
-	// A mint gets up to four attempts, the last ending within two minutes.
+	// A mint gets up to four attempts while none reached GitHub, the last
+	// ending within two minutes.
 	tokenMintBudget  = 2 * time.Minute
 	tokenMintRetries = 3
 	// tokenExpiryMargin is how long before its token's expiry a run is stopped.
@@ -116,6 +117,9 @@ func githubAPIProxy() (proxySetting, error) {
 	if err := proxySpellingsAgree(); err != nil {
 		return proxySetting{}, err
 	}
+	if err := socks5hRefused(); err != nil {
+		return proxySetting{}, err
+	}
 	proxy, err := envx.Proxy(httpclient.ProxyFunc)
 	if err != nil {
 		return proxySetting{}, err
@@ -152,6 +156,24 @@ func proxySpellingsAgree() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// socks5hRefused refuses each spelling of HTTPS_PROXY whose scheme is socks5h,
+// naming it and never its value. forgeapi refuses that scheme at the first
+// mint, since such a proxy resolves a name past the address check (tier 1);
+// this arm stops the container at start instead.
+func socks5hRefused() error {
+	var named []string
+	for _, name := range proxySpellings[0] {
+		scheme, _, ok := strings.Cut(os.Getenv(name), "://")
+		if ok && strings.EqualFold(scheme, "socks5h") {
+			named = append(named, name)
+		}
+	}
+	if len(named) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s: a socks5h:// proxy is not supported, use socks5://", strings.Join(named, " and "))
 }
 
 // proxySetting is a proxy URL with its credentials split out, as forgeapi
@@ -224,31 +246,26 @@ func newAppSource(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, er
 		install = creds.InstallationByID(app.installationID)
 	}
 	return creds.NewAppSource(forgeapi.Connection{
-		WebBaseURL: githubWebBase, Proxy: app.proxy.url, ProxyUsername: app.proxy.username, ProxyPassword: app.proxy.password,
+		Family: forgeapi.FamilyGitHub, WebBaseURL: githubWebBase, Proxy: app.proxy.url, ProxyUsername: app.proxy.username, ProxyPassword: app.proxy.password,
 	}, app.key,
 		creds.AppSourceConfig{Installation: install, Grant: creds.FullGrant()},
-		slices.Concat(appSourceOptions(app), opts)...)
+		slices.Concat(appSourceOptions(), opts)...)
 }
 
-// appSourceOptions is the scheduler's mint budget and, behind a proxy, leave
-// to reach a proxy on a private address.
-func appSourceOptions(app *appConfig) []forgeapi.Option {
-	opts := []forgeapi.Option{
+// appSourceOptions is the scheduler's mint budget. A proxy on a private
+// address needs no option: forgeapi's address policy judges GitHub's address.
+func appSourceOptions() []forgeapi.Option {
+	return []forgeapi.Option{
 		forgeapi.WithRetries(tokenMintRetries),
 		forgeapi.WithOperationTimeout(tokenMintBudget),
 	}
-	if app.proxy.url != "" {
-		// The operator named the proxy in the environment, and the proxy, not
-		// this process, dials GitHub, so the address policy only judges the proxy.
-		opts = append(opts, forgeapi.WithPrivateAddresses(true))
-	}
-	return opts
 }
 
 // transientMintError reports whether a failed mint is one a GitHub outage
-// causes: a server or network failure that outlasted the retries, a rate
-// limit, or the mint's own budget running out. A rejected key, a missing
-// installation or a refusal GitHub gives no class stays a hard failure.
+// causes: one forgeapi marks retryable (a server or network failure, a rate
+// limit, an answer that settles nothing) or the mint's own budget running
+// out. A refusal only a person repairs, such as a rejected key or a missing
+// installation, stays a hard failure.
 func transientMintError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true

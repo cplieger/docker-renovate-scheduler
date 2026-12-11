@@ -10,7 +10,7 @@ The only way to start a run from outside the scheduler is a `docker exec` of the
 
 The container runs as Renovate's non-root user, UID 12021, or as the user Compose `user:` sets. The socket belongs to that user, so `docker exec` runs must use it too. [Running as another user](configuration.md#running-as-another-user) explains what another user needs.
 
-With [GitHub App authentication](configuration.md#github-app-authentication), the private key stays in its read-only file. The scheduler reads it once at start. Each installation token lives one hour, goes only into that run's environment, and is never logged. The signed request token is never logged either. When GitHub's error message repeats it, the scheduler replaces it with `[redacted]`.
+With [GitHub App authentication](configuration.md#github-app-authentication), the private key stays in its read-only file. The scheduler reads it once at start. Each installation token lives one hour, goes only into that run's environment, and is never logged. The signed request token is never logged either. No log line quotes GitHub's error message, so a message that repeats the token never reaches the log.
 
 The key file stays readable for as long as the container runs, by every process running as the container's user. That includes the commands Renovate runs after an update, if you allow any with `RENOVATE_ALLOWED_COMMANDS`. A personal token in `RENOVATE_TOKEN` has the same exposure, through the Renovate process's environment. The difference is that a key does not expire. If you think the key leaked, delete it on the App's settings page and generate a new one.
 
@@ -41,7 +41,7 @@ A read-only root filesystem is not supported, because Renovate installs the tool
 | [`github.com/cplieger/go/httpclient/v2`](https://github.com/cplieger/go/tree/main/httpclient) | checking the proxy settings and applying `NO_PROXY` to GitHub's API |
 | [`github.com/cplieger/go/httpserver/v3`](https://github.com/cplieger/go/tree/main/httpserver) | the optional metrics listener's routes, timeouts, panic recovery, access log and shutdown |
 | [`github.com/cplieger/go/measure/v3`](https://github.com/cplieger/go/tree/main/measure) | the optional metrics page |
-| [`github.com/cplieger/forgeapi/v3`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and redacting and capping GitHub's error text before it is logged |
+| [`github.com/cplieger/forgeapi/v3`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and error text of its own that never quotes GitHub's answer |
 | [`github.com/cplieger/go/masked`](https://github.com/cplieger/go/tree/main/masked) | holding the proxy password so that no log line or formatted value shows it |
 | [`github.com/cplieger/go/ownersock`](https://github.com/cplieger/go/tree/main/ownersock) | binding the trigger socket so that only the scheduler's own user can reach it |
 | [`github.com/cplieger/go/scheduler/v3`](https://github.com/cplieger/go/tree/main/scheduler) | interval parsing, the run loop, the command runner and the socket queue |

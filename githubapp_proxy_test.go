@@ -46,7 +46,7 @@ func setProxyEnv(t *testing.T, env map[string]string) {
 }
 
 func TestLoadAppConfig_EachProxySchemeReachesForgeapiWithItsCredentialsSplitOut(t *testing.T) {
-	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
+	for _, scheme := range []string{"http", "https", "socks5"} {
 		t.Run(scheme, func(t *testing.T) {
 			setProxyEnv(t, map[string]string{"HTTPS_PROXY": scheme + "://renovate:" + proxyPassword + "@proxy.example:3128"})
 
@@ -57,6 +57,42 @@ func TestLoadAppConfig_EachProxySchemeReachesForgeapiWithItsCredentialsSplitOut(
 			}
 			if app.proxy.username != "renovate" || app.proxy.password.Reveal() != proxyPassword {
 				t.Errorf("app proxy credentials = %q and a %d-byte password, want the URL's", app.proxy.username, len(app.proxy.password.Reveal()))
+			}
+		})
+	}
+}
+
+func TestLoadAppConfig_ASocks5hProxyIsRefusedNamingItsVariableAndNotItsValue(t *testing.T) {
+	const value = "socks5h://renovate:" + proxyPassword + "@proxy.example:1080"
+	for _, tt := range []struct {
+		name string
+		env  map[string]string
+		want []string
+	}{
+		{name: "HTTPS_PROXY", env: map[string]string{"HTTPS_PROXY": value}, want: []string{"HTTPS_PROXY"}},
+		{name: "https_proxy", env: map[string]string{"https_proxy": value}, want: []string{"https_proxy"}},
+		{name: "both spellings", env: map[string]string{"HTTPS_PROXY": value, "https_proxy": value}, want: []string{"HTTPS_PROXY", "https_proxy"}},
+		{name: "upper-case scheme", env: map[string]string{"HTTPS_PROXY": "SOCKS5H://proxy.example:1080"}, want: []string{"HTTPS_PROXY"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setProxyEnv(t, tt.env)
+
+			app, err := loadAppConfig()
+
+			if err == nil {
+				t.Fatalf("loadAppConfig() = %+v, nil, want a socks5h refusal", app)
+			}
+			msg := err.Error()
+			for _, name := range tt.want {
+				if !strings.Contains(msg, name) {
+					t.Errorf("loadAppConfig() error = %q, want one naming %s", msg, name)
+				}
+			}
+			if !strings.Contains(msg, "use socks5://") {
+				t.Errorf("loadAppConfig() error = %q, want one telling the operator to use socks5://", msg)
+			}
+			if strings.Contains(msg, proxyPassword) || strings.Contains(msg, "proxy.example") {
+				t.Errorf("loadAppConfig() error = %q, which quotes the value", msg)
 			}
 		})
 	}
@@ -143,14 +179,17 @@ func TestLoadAppConfig_NoProxyNamingAnotherHostKeepsTheProxy(t *testing.T) {
 	}
 }
 
-func TestLoadAppConfig_WithoutAProxyPrivateAddressesStayRefused(t *testing.T) {
-	setProxyEnv(t, nil)
-	app := loadProxyConfig(t)
-
-	if app.proxy.url != "" {
-		t.Errorf("app proxy = %q, want none with no proxy variable set", app.proxy.url)
+func TestLoadAppConfig_PrivateAddressesStayRefusedWithOrWithoutAProxy(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no proxy": nil,
+		"a proxy":  {"HTTPS_PROXY": "http://10.0.0.5:3128"},
+		"socks5":   {"HTTPS_PROXY": "socks5://squid:1080"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setProxyEnv(t, env)
+			requirePrivateRefused(t, loadProxyConfig(t))
+		})
 	}
-	requirePrivateRefused(t, app)
 }
 
 // TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue derives each
@@ -308,13 +347,15 @@ func proxiedSource(t *testing.T) *creds.AppSource {
 	return src
 }
 
-// requirePrivateRefused requires app's source options to keep forgeapi's
-// refusal of a private address, by building a source on one.
+// requirePrivateRefused requires app's proxy and source options to keep
+// forgeapi's refusal of a private address, by building a source on one.
 func requirePrivateRefused(t *testing.T, app *appConfig) {
 	t.Helper()
-	_, err := creds.NewAppSource(forgeapi.Connection{WebBaseURL: "https://10.0.0.1"}, app.key,
+	_, err := creds.NewAppSource(forgeapi.Connection{
+		Family: forgeapi.FamilyGitHub, WebBaseURL: "https://10.0.0.1", Proxy: app.proxy.url, ProxyUsername: app.proxy.username, ProxyPassword: app.proxy.password,
+	}, app.key,
 		creds.AppSourceConfig{Installation: creds.InstallationByID(testInstallation), Grant: creds.FullGrant()},
-		appSourceOptions(app)...)
+		appSourceOptions()...)
 	if fe, ok := errors.AsType[*forgeapi.Error](err); !ok || fe.Code != forgeapi.CodePrivateAddressRefused {
 		t.Errorf("NewAppSource() on a private address with the scheduler's options = %v, want %s", err, forgeapi.CodePrivateAddressRefused)
 	}

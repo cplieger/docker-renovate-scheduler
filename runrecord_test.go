@@ -114,7 +114,7 @@ func shellRunner(script string) func(t *testing.T, d *daemon) {
 
 func tokenServer(status int, body string) func(t *testing.T, d *daemon) {
 	return func(t *testing.T, d *daemon) {
-		d.tokens = fakeGitHub(t, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
+		useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, status, body)
 		}, forgeapi.WithRetries(0))
 		d.installationID = testInstallation
@@ -126,7 +126,7 @@ func tokenServer(status int, body string) func(t *testing.T, d *daemon) {
 func rateLimitedOnce(then http.HandlerFunc) func(t *testing.T, d *daemon) {
 	return func(t *testing.T, d *daemon) {
 		var asked atomic.Int32
-		d.tokens = fakeGitHub(t, testInstallation, func(w http.ResponseWriter, r *http.Request) {
+		useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, r *http.Request) {
 			if asked.Add(1) == 1 {
 				w.Header().Set("Retry-After", "1")
 				writeJSON(w, http.StatusTooManyRequests, `{"message":"You have exceeded a secondary rate limit"}`)
@@ -326,7 +326,7 @@ func TestARateLimitedRunCountsItsFailureFromTheWaitsEnd(t *testing.T) {
 				reg := measure.NewRegistry(metricsPrefix)
 				d.metrics = newRunMetrics(reg, "external", "app", runBoot{})
 				var asked atomic.Int32
-				d.tokens = fakeGitHub(t, testInstallation, func(w http.ResponseWriter, r *http.Request) {
+				useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, r *http.Request) {
 					if asked.Add(1) == 1 {
 						w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())))
 						writeJSON(w, http.StatusTooManyRequests, `{"message":"You have exceeded a secondary rate limit"}`)
