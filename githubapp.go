@@ -127,26 +127,27 @@ func githubAPIProxy() (proxySetting, error) {
 	return splitProxy(u), nil
 }
 
-// proxySpellings are the two spellings of each proxy variable. Renovate reads
-// the upper-case one (lib/proxy.ts) and envx.Proxy the lower-case one, so two
-// that differ would send one run through two proxies.
+// proxySpellings are the two spellings of each proxy variable the token
+// requests read. Renovate reads the upper-case one (lib/proxy.ts) and
+// envx.Proxy the lower-case one, so two that differ give the scheduler and
+// Renovate different settings.
 var proxySpellings = [...][2]string{
 	{"HTTPS_PROXY", "https_proxy"},
-	{"HTTP_PROXY", "http_proxy"},
 	{"NO_PROXY", "no_proxy"},
 }
 
-// proxySpellingsAgree refuses each proxy variable whose two spellings are both
-// set to different values, naming both and neither value. It reads presence,
-// not envx's empty-is-unset: Renovate takes an empty HTTPS_PROXY as no proxy
-// where envx.Proxy falls through to https_proxy.
+// proxySpellingsAgree refuses each proxy variable whose two spellings are set
+// to different values, naming both and neither value. It reads presence for
+// the upper-case spelling only: Renovate takes an empty HTTPS_PROXY as no proxy
+// where envx.Proxy falls through to https_proxy, while an empty https_proxy
+// makes both read HTTPS_PROXY.
 func proxySpellingsAgree() error {
 	var errs []error
 	for _, names := range proxySpellings {
 		upper, upperSet := os.LookupEnv(names[0])
-		lower, lowerSet := os.LookupEnv(names[1])
-		if upperSet && lowerSet && upper != lower {
-			errs = append(errs, fmt.Errorf("%s and %s are set to different values: Renovate reads %s and the token requests read %s, so unset one or give both the same value",
+		lower := os.Getenv(names[1])
+		if upperSet && lower != "" && upper != lower {
+			errs = append(errs, fmt.Errorf("%s and %s are set to different values: Renovate reads %s and this scheduler reads %s, so unset one or give both the same value",
 				names[0], names[1], names[0], names[1]))
 		}
 	}

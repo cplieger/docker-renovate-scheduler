@@ -67,7 +67,6 @@ func TestLoadAppConfig_TwoSpellingsOfAProxyVariableThatDifferAreRefused(t *testi
 	for _, tt := range []struct{ name, upper, lower, upperValue, lowerValue string }{
 		{name: "HTTPS_PROXY differs", upper: "HTTPS_PROXY", lower: "https_proxy", upperValue: one, lowerValue: "http://two.example:3128"},
 		{name: "HTTPS_PROXY empty", upper: "HTTPS_PROXY", lower: "https_proxy", upperValue: "", lowerValue: one},
-		{name: "HTTP_PROXY differs", upper: "HTTP_PROXY", lower: "http_proxy", upperValue: one, lowerValue: "http://two.example:3128"},
 		{name: "NO_PROXY differs", upper: "NO_PROXY", lower: "no_proxy", upperValue: "one.example", lowerValue: "two.example"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,12 +98,14 @@ func TestLoadAppConfig_TwoSpellingsOfAProxyVariableThatAgreeOrOneAloneAreAccepte
 		{name: "HTTPS_PROXY equal", env: map[string]string{"HTTPS_PROXY": proxy, "https_proxy": proxy}},
 		{name: "HTTPS_PROXY alone", env: map[string]string{"HTTPS_PROXY": proxy}},
 		{name: "https_proxy alone", env: map[string]string{"https_proxy": proxy}},
+		{name: "https_proxy empty", env: map[string]string{"HTTPS_PROXY": proxy, "https_proxy": ""}},
 		{name: "HTTP_PROXY equal", env: map[string]string{"https_proxy": proxy, "HTTP_PROXY": proxy, "http_proxy": proxy}},
 		{name: "HTTP_PROXY alone", env: map[string]string{"https_proxy": proxy, "HTTP_PROXY": proxy}},
 		{name: "http_proxy alone", env: map[string]string{"https_proxy": proxy, "http_proxy": proxy}},
 		{name: "NO_PROXY equal", env: map[string]string{"https_proxy": proxy, "NO_PROXY": "uploads.github.com", "no_proxy": "uploads.github.com"}},
 		{name: "NO_PROXY alone", env: map[string]string{"https_proxy": proxy, "NO_PROXY": "uploads.github.com"}},
 		{name: "no_proxy alone", env: map[string]string{"https_proxy": proxy, "no_proxy": "uploads.github.com"}},
+		{name: "no_proxy empty", env: map[string]string{"https_proxy": proxy, "NO_PROXY": "uploads.github.com", "no_proxy": ""}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			setProxyEnv(t, tt.env)
