@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/envx/v3"
+	"github.com/cplieger/go/httpclient/v2"
 	"github.com/cplieger/go/masked"
 )
 
@@ -109,29 +109,49 @@ func loadAppConfig() (*appConfig, error) {
 	return &appConfig{key: key, proxy: proxy, appID: appID, installationID: int64(instID)}, nil
 }
 
-// githubAPIProxy answers the proxy the token requests leave through, "" for a
-// direct dial: HTTPS_PROXY unless NO_PROXY exempts GitHub's API, as net/http's
-// default transport reads them, since forgeapi reads neither. A value that is
-// no proxy URL is refused, where net/http would dial directly or misread it.
-// net/http reads the variables once per process.
+// githubAPIProxy is the proxy the token requests leave through, zero for a
+// direct dial. It applies NO_PROXY with net/http's matching rules, since
+// forgeapi reads no proxy variable.
 func githubAPIProxy() (proxySetting, error) {
-	raw := cmp.Or(envx.String("HTTPS_PROXY"), envx.String("https_proxy"))
-	if raw == "" {
-		return proxySetting{}, nil
+	if err := proxySpellingsAgree(); err != nil {
+		return proxySetting{}, err
 	}
-	// No error quotes the value, which can hold the proxy's password.
-	refused := errors.New("HTTPS_PROXY (or https_proxy) does not hold a proxy URL")
-	if !isProxyURL(raw) {
-		return proxySetting{}, refused
-	}
-	u, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "https", Host: githubAPIHost}})
+	proxy, err := envx.Proxy(httpclient.ProxyFunc)
 	if err != nil {
-		return proxySetting{}, refused
+		return proxySetting{}, err
 	}
-	if u == nil {
-		return proxySetting{}, nil
+	u, err := proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: githubAPIHost}})
+	if err != nil || u == nil {
+		return proxySetting{}, err
 	}
 	return splitProxy(u), nil
+}
+
+// proxySpellings are the two spellings of each proxy variable the token
+// requests read. Renovate reads the upper-case one (lib/proxy.ts) and
+// envx.Proxy the lower-case one, so two that differ give the scheduler and
+// Renovate different settings.
+var proxySpellings = [...][2]string{
+	{"HTTPS_PROXY", "https_proxy"},
+	{"NO_PROXY", "no_proxy"},
+}
+
+// proxySpellingsAgree refuses each proxy variable whose two spellings are set
+// to different values, naming both and neither value. It reads presence for
+// the upper-case spelling only: Renovate takes an empty HTTPS_PROXY as no proxy
+// where envx.Proxy falls through to https_proxy, while an empty https_proxy
+// makes both read HTTPS_PROXY.
+func proxySpellingsAgree() error {
+	var errs []error
+	for _, names := range proxySpellings {
+		upper, upperSet := os.LookupEnv(names[0])
+		lower := os.Getenv(names[1])
+		if upperSet && lower != "" && upper != lower {
+			errs = append(errs, fmt.Errorf("%s and %s are set to different values: Renovate reads %s and this scheduler reads %s, so unset one or give both the same value",
+				names[0], names[1], names[0], names[1]))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // proxySetting is a proxy URL with its credentials split out, as forgeapi
@@ -154,25 +174,6 @@ func splitProxy(u *url.URL) proxySetting {
 	bare.User = nil
 	p.url = bare.String()
 	return p
-}
-
-// isProxyURL reports whether raw names a proxy forgeapi dials: an http,
-// https or SOCKS5 URL with a host, a port or none (its scheme's default),
-// and nothing after it, or net/http's bare host[:port] form, read as http.
-func isProxyURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		u, err = url.Parse("http://" + raw)
-	}
-	if err != nil || u.Hostname() == "" || strings.TrimPrefix(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return false
-		}
-	}
-	return slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme)
 }
 
 func notPositiveInt(key string) error {

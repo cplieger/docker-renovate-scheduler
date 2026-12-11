@@ -38,6 +38,7 @@ A read-only root filesystem is not supported, because Renovate installs the tool
 | [`github.com/cplieger/go/filesafe`](https://github.com/cplieger/go/tree/main/filesafe) | the write check on the base directory |
 | [`github.com/cplieger/go/envx/v3`](https://github.com/cplieger/go/tree/main/envx) | reading environment variables |
 | [`github.com/cplieger/go/health/v2`](https://github.com/cplieger/go/tree/main/health) | the health verdict, its health file for the healthcheck, and the `/healthz` answer |
+| [`github.com/cplieger/go/httpclient/v2`](https://github.com/cplieger/go/tree/main/httpclient) | checking the proxy settings and applying `NO_PROXY` to GitHub's API |
 | [`github.com/cplieger/go/httpserver/v3`](https://github.com/cplieger/go/tree/main/httpserver) | the optional metrics listener's routes, timeouts, panic recovery, access log and shutdown |
 | [`github.com/cplieger/go/measure/v3`](https://github.com/cplieger/go/tree/main/measure) | the optional metrics page |
 | [`github.com/cplieger/forgeapi/v3`](https://github.com/cplieger/forgeapi) | the GitHub App token request: signing, retries, and redacting and capping GitHub's error text before it is logged |
