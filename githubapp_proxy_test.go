@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -24,12 +25,15 @@ const proxyPassword = "proxy-pass"
 
 var proxyVars = []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"}
 
-// setProxyEnv gives t App settings and clears every proxy variable, then sets
+// setProxyEnv gives t App settings and unsets every proxy variable, then sets
 // env. Not parallel: it sets the process environment.
 func setProxyEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	for _, name := range proxyVars {
-		t.Setenv(name, "")
+		t.Setenv(name, "") // restores the variable after t
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("os.Unsetenv(%s) error = %v", name, err)
+		}
 	}
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 	t.Setenv(envAppID, "4242")
@@ -58,14 +62,57 @@ func TestLoadAppConfig_EachProxySchemeReachesForgeapiWithItsCredentialsSplitOut(
 	}
 }
 
-func TestLoadAppConfig_TheLowerCaseProxyVariableWins(t *testing.T) {
-	setProxyEnv(t, map[string]string{
-		"https_proxy": "http://lower.example:3128",
-		"HTTPS_PROXY": "http://upper.example:3128",
-	})
+func TestLoadAppConfig_TwoSpellingsOfAProxyVariableThatDifferAreRefused(t *testing.T) {
+	const one = "http://renovate:" + proxyPassword + "@one.example:3128"
+	for _, tt := range []struct{ name, upper, lower, upperValue, lowerValue string }{
+		{name: "HTTPS_PROXY differs", upper: "HTTPS_PROXY", lower: "https_proxy", upperValue: one, lowerValue: "http://two.example:3128"},
+		{name: "HTTPS_PROXY empty", upper: "HTTPS_PROXY", lower: "https_proxy", upperValue: "", lowerValue: one},
+		{name: "HTTP_PROXY differs", upper: "HTTP_PROXY", lower: "http_proxy", upperValue: one, lowerValue: "http://two.example:3128"},
+		{name: "NO_PROXY differs", upper: "NO_PROXY", lower: "no_proxy", upperValue: "one.example", lowerValue: "two.example"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setProxyEnv(t, map[string]string{tt.upper: tt.upperValue, tt.lower: tt.lowerValue})
 
-	if app := loadProxyConfig(t); app.proxy.url != "http://lower.example:3128" {
-		t.Errorf("app proxy = %q, want https_proxy's", app.proxy.url)
+			app, err := loadAppConfig()
+
+			if err == nil {
+				t.Fatalf("loadAppConfig() = %+v, nil, want a refusal of %s and %s", app, tt.upper, tt.lower)
+			}
+			if msg := err.Error(); !strings.Contains(msg, tt.upper) || !strings.Contains(msg, tt.lower) {
+				t.Errorf("loadAppConfig() error = %q, want one naming %s and %s", msg, tt.upper, tt.lower)
+			}
+			for _, value := range []string{proxyPassword, "one.example", "two.example"} {
+				if strings.Contains(err.Error(), value) {
+					t.Errorf("loadAppConfig() error = %q, which quotes %q", err, value)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadAppConfig_TwoSpellingsOfAProxyVariableThatAgreeOrOneAloneAreAccepted(t *testing.T) {
+	const proxy = "http://proxy.example:3128"
+	for _, tt := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "HTTPS_PROXY equal", env: map[string]string{"HTTPS_PROXY": proxy, "https_proxy": proxy}},
+		{name: "HTTPS_PROXY alone", env: map[string]string{"HTTPS_PROXY": proxy}},
+		{name: "https_proxy alone", env: map[string]string{"https_proxy": proxy}},
+		{name: "HTTP_PROXY equal", env: map[string]string{"https_proxy": proxy, "HTTP_PROXY": proxy, "http_proxy": proxy}},
+		{name: "HTTP_PROXY alone", env: map[string]string{"https_proxy": proxy, "HTTP_PROXY": proxy}},
+		{name: "http_proxy alone", env: map[string]string{"https_proxy": proxy, "http_proxy": proxy}},
+		{name: "NO_PROXY equal", env: map[string]string{"https_proxy": proxy, "NO_PROXY": "uploads.github.com", "no_proxy": "uploads.github.com"}},
+		{name: "NO_PROXY alone", env: map[string]string{"https_proxy": proxy, "NO_PROXY": "uploads.github.com"}},
+		{name: "no_proxy alone", env: map[string]string{"https_proxy": proxy, "no_proxy": "uploads.github.com"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setProxyEnv(t, tt.env)
+
+			if app := loadProxyConfig(t); app.proxy.url != proxy {
+				t.Errorf("app proxy = %q, want %q", app.proxy.url, proxy)
+			}
+		})
 	}
 }
 

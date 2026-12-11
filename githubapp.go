@@ -110,9 +110,12 @@ func loadAppConfig() (*appConfig, error) {
 }
 
 // githubAPIProxy is the proxy the token requests leave through, zero for a
-// direct dial. httpclient.ProxyFunc checks the variables envx.Proxy reads and
-// applies NO_PROXY to GitHub's API as net/http does, since forgeapi reads none.
+// direct dial. It applies NO_PROXY with net/http's matching rules, since
+// forgeapi reads no proxy variable.
 func githubAPIProxy() (proxySetting, error) {
+	if err := proxySpellingsAgree(); err != nil {
+		return proxySetting{}, err
+	}
 	proxy, err := envx.Proxy(httpclient.ProxyFunc)
 	if err != nil {
 		return proxySetting{}, err
@@ -122,6 +125,32 @@ func githubAPIProxy() (proxySetting, error) {
 		return proxySetting{}, err
 	}
 	return splitProxy(u), nil
+}
+
+// proxySpellings are the two spellings of each proxy variable. Renovate reads
+// the upper-case one (lib/proxy.ts) and envx.Proxy the lower-case one, so two
+// that differ would send one run through two proxies.
+var proxySpellings = [...][2]string{
+	{"HTTPS_PROXY", "https_proxy"},
+	{"HTTP_PROXY", "http_proxy"},
+	{"NO_PROXY", "no_proxy"},
+}
+
+// proxySpellingsAgree refuses each proxy variable whose two spellings are both
+// set to different values, naming both and neither value. It reads presence,
+// not envx's empty-is-unset: Renovate takes an empty HTTPS_PROXY as no proxy
+// where envx.Proxy falls through to https_proxy.
+func proxySpellingsAgree() error {
+	var errs []error
+	for _, names := range proxySpellings {
+		upper, upperSet := os.LookupEnv(names[0])
+		lower, lowerSet := os.LookupEnv(names[1])
+		if upperSet && lowerSet && upper != lower {
+			errs = append(errs, fmt.Errorf("%s and %s are set to different values: Renovate reads %s and the token requests read %s, so unset one or give both the same value",
+				names[0], names[1], names[0], names[1]))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // proxySetting is a proxy URL with its credentials split out, as forgeapi
