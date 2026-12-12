@@ -112,20 +112,39 @@ func (h handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// fakeGitHub returns the scheduler's App source for installationID, built as
-// production builds it, answered by handler; opts follow the scheduler's.
-func fakeGitHub(t *testing.T, installationID int64, handler http.HandlerFunc, opts ...forgeapi.Option) *creds.AppSource {
+// fakeApps numbers the fake Apps: forgeapi keeps one rate-limit account per
+// App ID for the whole process, so a limit one test's fake states would hold
+// another test's mints under a shared ID.
+var fakeApps atomic.Int64
+
+// fakeApp is the settings of a fresh App ID's installationID.
+func fakeApp(t *testing.T, installationID int64) *appConfig {
 	t.Helper()
-	key, err := creds.NewAppKey(strconv.Itoa(testAppID), testAppKey())
+	appID := testAppID + int(fakeApps.Add(1))
+	key, err := creds.NewAppKey(strconv.Itoa(appID), testAppKey())
 	if err != nil {
 		t.Fatalf("NewAppKey: %v", err)
 	}
-	src, err := newAppSource(&appConfig{key: key, appID: testAppID, installationID: installationID},
-		slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
+	return &appConfig{key: key, appID: appID, installationID: installationID}
+}
+
+// fakeGitHub returns the scheduler's App source for app, built as production
+// builds it, answered by handler; opts follow the scheduler's.
+func fakeGitHub(t *testing.T, app *appConfig, handler http.HandlerFunc, opts ...forgeapi.Option) *creds.AppSource {
+	t.Helper()
+	src, err := newAppSource(app, slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
 	if err != nil {
 		t.Fatalf("newAppSource: %v", err)
 	}
 	return src
+}
+
+// useFakeGitHub gives d a fresh App's installationID and its source answered
+// by handler, as runDaemon pairs them.
+func useFakeGitHub(t *testing.T, d *daemon, installationID int64, handler http.HandlerFunc, opts ...forgeapi.Option) {
+	t.Helper()
+	d.app = fakeApp(t, installationID)
+	d.tokens = fakeGitHub(t, d.app, handler, opts...)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body string) {
@@ -204,7 +223,7 @@ func TestLoadAppConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("app key JWT() error = %v", err)
 			}
-			if claims := verifyJWT(t, jwt); claims["iss"] != "4242" {
+			if claims := verifyJWT(t, jwt.Reveal()); claims["iss"] != "4242" {
 				t.Errorf("app key JWT iss = %v, want %s's value \"4242\"", claims["iss"], envAppID)
 			}
 		})
@@ -423,7 +442,7 @@ func TestRunTimeoutFor_StopsTheRunBeforeTheTokenExpires(t *testing.T) {
 func appModeDaemon(t *testing.T, runner scheduler.CommandRunner, handler http.HandlerFunc, opts ...forgeapi.Option) *daemon {
 	t.Helper()
 	d, _ := newBareDaemon(t, runner)
-	d.tokens = fakeGitHub(t, testInstallation, handler, opts...)
+	useFakeGitHub(t, d, testInstallation, handler, opts...)
 	d.installationID = testInstallation
 	return d
 }
@@ -498,8 +517,8 @@ func TestExecute_AppModeMintsWithTheAppIDAndTheFullGrant(t *testing.T) {
 	if !ok {
 		t.Fatalf("Authorization = %q, want a Bearer JWT", gotAuth)
 	}
-	if claims := verifyJWT(t, jwt); claims["iss"] != "4242" {
-		t.Errorf("bearer JWT iss = %v, want %s's value \"4242\"", claims["iss"], envAppID)
+	if iss, want := verifyJWT(t, jwt)["iss"], strconv.Itoa(d.app.appID); iss != want {
+		t.Errorf("bearer JWT iss = %v, want the App ID %s", iss, want)
 	}
 	var body map[string]any
 	if len(bytes.TrimSpace(gotBody)) > 0 {
@@ -564,7 +583,7 @@ func TestExecute_ResolvesTheSingleInstallationWhenNoIDIsSet(t *testing.T) {
 	rec := capture.Default(t)
 	var posted []string
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	d.tokens = fakeGitHub(t, 0, func(w http.ResponseWriter, r *http.Request) {
+	useFakeGitHub(t, d, 0, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/app/installations" {
 			writeJSON(w, http.StatusOK, `[{"id":91,"account":{"login":"octo"}}]`)
 			return
@@ -589,31 +608,42 @@ func TestExecute_ResolvesTheSingleInstallationWhenNoIDIsSet(t *testing.T) {
 	}
 }
 
-// TestExecute_AReinstallAfterASuspensionLogsTheNewInstallation covers a
-// suspended installation the owner replaces with a reinstall: the first run
-// after the re-probe wait mints for the new installation, and its lines name
-// that one. Not parallel: it swaps the global slog default.
-func TestExecute_AReinstallAfterASuspensionLogsTheNewInstallation(t *testing.T) {
+// TestExecute_AReinstallRebuildsTheSource covers an App reinstalled under a
+// new installation ID: the old ID's token request answers 404, and the
+// lookup after forgeapi's 5-minute re-probe wait finds the new installation,
+// which ends the source. That run rebuilds the source once, mints for the new
+// installation and logs it once. Not parallel: it swaps the global slog
+// default and newTokenSource.
+func TestExecute_AReinstallRebuildsTheSource(t *testing.T) {
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	var mu sync.Mutex
+	installed, minted := "42", []string(nil)
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet && r.URL.Path == "/app/installations" {
+			writeJSON(w, http.StatusOK, `[{"id":`+installed+`,"account":{"login":"octo"}}]`)
+			return
+		}
+		if r.URL.Path != "/app/installations/"+installed+"/access_tokens" {
+			writeJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			return
+		}
+		minted = append(minted, installed)
+		writeJSON(w, http.StatusCreated, tokenBody())
+	}
+	var rebuilt int
+	built := newTokenSource
+	newTokenSource = func(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, error) {
+		rebuilt++
+		return built(app, slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
+	}
+	t.Cleanup(func() { newTokenSource = built })
+
 	synctest.Test(t, func(t *testing.T) {
 		rec := capture.Default(t)
-		var mu sync.Mutex
-		installed, minted := "1", ""
 		d, _ := newBareDaemon(t, recordingRunner("true", nil))
-		d.tokens = fakeGitHub(t, 0, func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
-			if r.Method == http.MethodGet && r.URL.Path == "/app/installations" {
-				writeJSON(w, http.StatusOK, `[{"id":`+installed+`,"account":{"login":"octo"}}]`)
-				return
-			}
-			if r.URL.Path != "/app/installations/2/access_tokens" {
-				writeJSON(w, http.StatusForbidden, `{"message":"This installation has been suspended"}`)
-				return
-			}
-			minted = "2"
-			writeJSON(w, http.StatusCreated, tokenBody())
-		})
+		useFakeGitHub(t, d, 0, handler)
 		run := func() trigger.Result {
 			t.Helper()
 			j := newJob("interval", nil, nil)
@@ -621,26 +651,31 @@ func TestExecute_AReinstallAfterASuspensionLogsTheNewInstallation(t *testing.T) 
 			return <-j.Result()
 		}
 
-		if out := run(); out.OK || out.Reason != mintFailedReason {
-			t.Fatalf("run on the suspended installation = ok %v reason %q, want a failure with %q", out.OK, out.Reason, mintFailedReason)
+		if out := run(); !out.OK {
+			t.Fatalf("run before the reinstall = ok false (reason %q), want a token for installation 42", out.Reason)
 		}
 		mu.Lock()
-		installed = "2"
+		installed = "43"
 		mu.Unlock()
-		// forgeapi's re-probe wait after a first terminal refusal is 5 minutes.
+		if out := run(); out.OK || out.Reason != mintFailedReason {
+			t.Fatalf("run on the uninstalled 42 = ok %v reason %q, want a failure with %q", out.OK, out.Reason, mintFailedReason)
+		}
 		time.Sleep(5*time.Minute + time.Second)
 		if out := run(); !out.OK {
-			t.Fatalf("run after the reinstall = ok false (reason %q), want a token for the new installation", out.Reason)
+			t.Fatalf("run after the re-probe wait = ok false (reason %q), want a token for installation 43", out.Reason)
 		}
 
-		if minted != "2" {
-			t.Fatalf("no token minted for installation 2, so the run did not reach the reinstall")
+		if !slices.Equal(minted, []string{"42", "43"}) {
+			t.Errorf("tokens minted for %q, want [42 43]", minted)
 		}
-		if got := rec.AttrValuesExact("github app installation token issued", "installation_id"); !slices.Equal(got, []string{minted}) {
-			t.Errorf("issued lines' installation_id = %q, want [%q], the installation the token was minted for", got, minted)
+		if rebuilt != 1 {
+			t.Errorf("sources rebuilt = %d, want 1, for the one reinstall", rebuilt)
 		}
-		if got := rec.AttrValuesExact("github app installation resolved", "installation_id"); !slices.Equal(got, []string{"2"}) {
-			t.Errorf("resolved lines' installation_id = %q, want [\"2\"]: one line, for the installation a token was minted for", got)
+		if got := rec.AttrValuesExact("github app installation token issued", "installation_id"); !slices.Equal(got, []string{"42", "43"}) {
+			t.Errorf("issued lines' installation_id = %q, want [42 43], the installation each token was minted for", got)
+		}
+		if got := rec.AttrValuesExact("github app installation resolved", "installation_id"); !slices.Equal(got, []string{"42", "43"}) {
+			t.Errorf("resolved lines' installation_id = %q, want [42 43]: one line for each installation", got)
 		}
 	})
 }
@@ -697,13 +732,13 @@ func TestExecute_TokenFailureFailsTheRunWithoutStartingRenovate(t *testing.T) {
 	}
 }
 
-// TestExecute_SeveralInstallationsFailTheRunNamingEach is not parallel: it
+// TestExecute_SeveralInstallationsFailTheRunNamingTheCount is not parallel: it
 // swaps the global slog default.
-func TestExecute_SeveralInstallationsFailTheRunNamingEach(t *testing.T) {
+func TestExecute_SeveralInstallationsFailTheRunNamingTheCount(t *testing.T) {
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 	rec := capture.Default(t)
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	d.tokens = fakeGitHub(t, 0, func(w http.ResponseWriter, _ *http.Request) {
+	useFakeGitHub(t, d, 0, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, `[{"id":1,"account":{"login":"a"}},{"id":2,"account":{"login":"b"}}]`)
 	})
 
@@ -713,10 +748,8 @@ func TestExecute_SeveralInstallationsFailTheRunNamingEach(t *testing.T) {
 	if out := <-j.Result(); out.OK || out.Reason != mintFailedReason {
 		t.Errorf("outcome = ok %v reason %q, want a failure with reason %q", out.OK, out.Reason, mintFailedReason)
 	}
-	for _, account := range []string{"a (1)", "b (2)"} {
-		if !rec.AttrContains("github app token request failed", "error", account) {
-			t.Errorf("the failure line's error does not name the installation %q", account)
-		}
+	if !rec.AttrContains("github app token request failed", "error", "2 installations") {
+		t.Error("the failure line's error does not name the 2 installations")
 	}
 	if !rec.AttrContains("github app token request failed", "hint", envAppInstallationID) {
 		t.Errorf("the failure line's hint does not name %s", envAppInstallationID)
@@ -733,19 +766,19 @@ func TestTransientMintError(t *testing.T) {
 		status int
 		want   bool
 	}{
-		{name: "a server error after the retries", status: http.StatusServiceUnavailable, want: true},
+		{name: "a server error", status: http.StatusServiceUnavailable, want: true},
 		{name: "a secondary rate limit", status: http.StatusTooManyRequests, want: true},
 		{name: "a spent primary rate limit", status: http.StatusForbidden, header: http.Header{"X-Ratelimit-Remaining": {"0"}}, want: true},
 		{name: "a rejected key", status: http.StatusUnauthorized},
 		{name: "a missing installation", status: http.StatusNotFound},
 		{name: "a suspended installation", status: http.StatusForbidden},
 		{name: "a refused grant", status: http.StatusUnprocessableEntity},
-		{name: "an unclassified refusal", status: http.StatusBadRequest},
+		{name: "an answer that settles nothing", status: http.StatusBadRequest, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			src := fakeGitHub(t, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
+			src := fakeGitHub(t, fakeApp(t, testInstallation), func(w http.ResponseWriter, _ *http.Request) {
 				maps.Copy(w.Header(), tt.header)
 				writeJSON(w, tt.status, `{"message":"refused"}`)
 			}, forgeapi.WithRetries(0))
@@ -761,7 +794,7 @@ func TestTransientMintError(t *testing.T) {
 	}
 	t.Run("a GitHub that never answers", func(t *testing.T) {
 		t.Parallel()
-		src := fakeGitHub(t, testInstallation, nil, forgeapi.WithWireTransport(hangingTransport{}),
+		src := fakeGitHub(t, fakeApp(t, testInstallation), nil, forgeapi.WithWireTransport(hangingTransport{}),
 			forgeapi.WithRetries(0), forgeapi.WithOperationTimeout(300*time.Millisecond))
 
 		_, err := src.Mint(t.Context())
@@ -783,9 +816,9 @@ func (hangingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return nil, r.Context().Err()
 }
 
-// TestExecute_TokenOutageIsToleratedForTheGrace covers a GitHub outage that
-// outlasts the mint's retries: like a repository error it passes as a warning
-// until it has lasted failureGrace, while a rejected key (above) fails at once.
+// TestExecute_TokenOutageIsToleratedForTheGrace covers a GitHub outage: like
+// a repository error it passes as a warning until it has lasted failureGrace,
+// while a rejected key (above) fails at once.
 func TestExecute_TokenOutageIsToleratedForTheGrace(t *testing.T) {
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 	var started [][]string
@@ -966,7 +999,7 @@ func TestExecute_ARateLimitWaitKeepsHealthAsItWas(t *testing.T) {
 				waited := make(chan struct{})
 				var asked atomic.Int32
 				d, _ := newBareDaemon(t, nil)
-				d.tokens = fakeGitHub(t, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
+				useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
 					switch asked.Add(1) {
 					case 1:
 						w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
@@ -1110,7 +1143,7 @@ func TestExecute_ARateLimitWaitCountsNothingTowardTheGrace(t *testing.T) {
 }
 
 // TestExecute_TokenNeverReachesTheLog renders every scheduler line at debug,
-// through a retried mint, a successful run and a failed one, and requires
+// through a mint GitHub answers 502, a successful run and a failed one, and requires
 // neither the token nor the JWT in the output. Not parallel: it swaps the
 // global slog default.
 func TestExecute_TokenNeverReachesTheLog(t *testing.T) {
@@ -1158,8 +1191,8 @@ func TestExecute_TokenNeverReachesTheLog(t *testing.T) {
 }
 
 // TestExecute_AReflectedJWTNeverReachesTheLog uses a server that echoes the
-// bearer JWT in its error message. Not parallel: it swaps the global slog
-// default.
+// bearer JWT in its error message, which no line may carry. Not parallel: it
+// swaps the global slog default.
 func TestExecute_AReflectedJWTNeverReachesTheLog(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1180,7 +1213,7 @@ func TestExecute_AReflectedJWTNeverReachesTheLog(t *testing.T) {
 				mu.Lock()
 				jwts = append(jwts, jwt)
 				mu.Unlock()
-				writeJSON(w, tt.status, `{"message":"rejected `+jwt+`"}`)
+				writeJSON(w, tt.status, `{"message":"echoed `+jwt+`"}`)
 			})
 
 			j := newJob("interval", nil, nil)
@@ -1190,8 +1223,11 @@ func TestExecute_AReflectedJWTNeverReachesTheLog(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			logged := buf.String()
-			if !strings.Contains(logged, "rejected [redacted]") {
-				t.Fatalf("log lacks the redacted server message, so the test did not reach it:\n%s", logged)
+			if !strings.Contains(logged, "github app token request failed") {
+				t.Fatalf("log lacks the failure line, so the test did not reach a refusal:\n%s", logged)
+			}
+			if strings.Contains(logged, "echoed") {
+				t.Errorf("log carries GitHub's message:\n%s", logged)
 			}
 			for _, jwt := range jwts {
 				// A length cap alone would keep the header, the claims and part
