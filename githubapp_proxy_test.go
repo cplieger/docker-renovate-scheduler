@@ -210,7 +210,7 @@ func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T)
 		{key: "HTTPS_PROXY", value: "http://" + login + ":3128", reason: httpclient.ProxyNoHost},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128/path", reason: httpclient.ProxyHasPath},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128?", reason: httpclient.ProxyHasQuery},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128#", reason: httpclient.ProxyHasFragment},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128#frag", reason: httpclient.ProxyHasFragment},
 		{key: "http_proxy", value: login + "proxy.example:3128", reason: httpclient.ProxyNoScheme},
 	}
 	for _, tt := range tests {
