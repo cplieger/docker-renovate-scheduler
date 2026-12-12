@@ -9,7 +9,7 @@ require (
 	github.com/cplieger/go/filesafe v1.3.0-dev.3
 	github.com/cplieger/go/health/v2 v2.1.0-dev.5
 	github.com/cplieger/go/httpclient/v2 v2.0.0-dev.5
-	github.com/cplieger/go/httpserver/v3 v3.0.0-dev.19
+	github.com/cplieger/go/httpserver/v3 v3.0.0-dev.21
 	github.com/cplieger/go/masked v1.1.0-dev.3
 	github.com/cplieger/go/measure/v3 v3.0.0-dev.1
 	github.com/cplieger/go/ownersock v1.1.0-dev.5
