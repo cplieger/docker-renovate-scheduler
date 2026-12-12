@@ -2,8 +2,8 @@ github.com/VictoriaMetrics/metrics v1.45.0 h1:Tv8dZRAjkO90rBTxYrWOHUWFBHsAKdKcZY
 github.com/VictoriaMetrics/metrics v1.45.0/go.mod h1:xDM82ULLYCYdFRgQ2JBxi8Uf1+8En1So9YUwlGTOqTc=
 github.com/VictoriaMetrics/metricsql v0.87.6 h1:ntNG1DIPuodX4K/PA/fHHOW3ZyfIQBi/vjTldKxjpW8=
 github.com/VictoriaMetrics/metricsql v0.87.6/go.mod h1:d4EisFO6ONP/HIGDYTAtwrejJBBeKGQYiRl095bS4QQ=
-github.com/cplieger/forgeapi/v3 v3.0.0-dev.29 h1:uUO9PCEVZpFRjqpBiwJ0Q6MU2EimoptkC2ozqpnZm2Y=
-github.com/cplieger/forgeapi/v3 v3.0.0-dev.29/go.mod h1:CT5B/Tp6fvy528ng9gR4yG4iJuJ11jgBShR/UHqFA+g=
+github.com/cplieger/forgeapi/v3 v3.0.0-dev.34 h1:iULdavSkvLA8mIYx9sPy0v2Ad5HqmyooIqLYWTYaghY=
+github.com/cplieger/forgeapi/v3 v3.0.0-dev.34/go.mod h1:VDZnzQtQQ0/yFwOPCNbilId+58hO5j3RCyVMmrex/Q4=
 github.com/cplieger/go/apptest v1.0.0-dev.4 h1:5HSyRZ7v8QYK/1WiDt9ej6JzuoMSBFNntn8fD3OEQ80=
 github.com/cplieger/go/apptest v1.0.0-dev.4/go.mod h1:WT+B1NdaNpTW+bbPU84YPQgaj8SVUDFrgU3IkniEEqg=
 github.com/cplieger/go/envx/v3 v3.0.0-dev.11 h1:DleWqkkyVIsMSqlMTS5XIZ1KapOFXX+SWBW/jgoAXjM=
@@ -36,8 +36,8 @@ github.com/cplieger/go/sealed/v2 v2.0.0-dev.4 h1:1yw6HJOj/Z+SyjKPFZ0ARBCzA/bpb34
 github.com/cplieger/go/sealed/v2 v2.0.0-dev.4/go.mod h1:eNOs13udSIRpFnOlbFK0v70PtHRE7ohzxMhVYmqFvnM=
 github.com/cplieger/go/slogx v1.2.0-dev.4 h1:yDYOeA91au2ewFhrUTMUBjSRHCGCMwqAeITQenGGpmY=
 github.com/cplieger/go/slogx v1.2.0-dev.4/go.mod h1:r0VpGqAAjjlX2zGtTlXxeA5LAku/UX0sKonsSUmTlYs=
-github.com/cplieger/go/ssrf/v2 v2.0.0-dev.8 h1:ZYHxOheByokOwbihaUhSOICLHTKCW3u+o3duo+C9MS8=
-github.com/cplieger/go/ssrf/v2 v2.0.0-dev.8/go.mod h1:Y4rnB3twusXqcqwk46qSruFShnB6i6Q5mDbE4ZSkMtI=
+github.com/cplieger/go/ssrf/v2 v2.0.0-dev.9 h1:giGU1p83Sc3FntlmOj26ZzmkZQ+rHeZaM0Jl0D5khXc=
+github.com/cplieger/go/ssrf/v2 v2.0.0-dev.9/go.mod h1:Y4rnB3twusXqcqwk46qSruFShnB6i6Q5mDbE4ZSkMtI=
 github.com/cplieger/go/textsafe v1.2.0-dev.2 h1:FikQwsu/ZiLL0h2xUoFFkE9r+hG3QDxxWGJR6Tl5tzI=
 github.com/cplieger/go/textsafe v1.2.0-dev.2/go.mod h1:Rtaf+NDDYytxacLjtKbcyyf1BByRHr89W4Dr0FZ6dfI=
 github.com/cplieger/go/urlform v1.3.0-dev.2 h1:vy/2eO26zrubrD7hsyBPfuKcHQ5jImocvkBm5UPO1ug=
