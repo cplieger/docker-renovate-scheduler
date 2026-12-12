@@ -159,9 +159,8 @@ func proxySpellingsAgree() error {
 }
 
 // socks5hRefused refuses each spelling of HTTPS_PROXY whose scheme is socks5h,
-// naming it and never its value. forgeapi refuses that scheme at the first
-// mint, since such a proxy resolves a name past the address check (tier 1);
-// this arm stops the container at start instead.
+// naming it and never its value. forgeapi also refuses that scheme when the
+// source is built, but its error names no variable.
 func socks5hRefused() error {
 	var named []string
 	for _, name := range proxySpellings[0] {
@@ -253,7 +252,7 @@ func newAppSource(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, er
 }
 
 // appSourceOptions is the scheduler's mint budget. A proxy on a private
-// address needs no option: forgeapi's address policy judges GitHub's address.
+// address needs no option.
 func appSourceOptions() []forgeapi.Option {
 	return []forgeapi.Option{
 		forgeapi.WithRetries(tokenMintRetries),
