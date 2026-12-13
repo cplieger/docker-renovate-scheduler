@@ -396,9 +396,10 @@ func resultOf(res runResult) string {
 		return resultRepositoryError
 	case runContained:
 		return resultContained
-	}
-	if res.exitCode == abortExitCode {
-		return resultAborted
+	case runFailed:
+		if res.exitCode == abortExitCode {
+			return resultAborted
+		}
 	}
 	return resultFailed
 }

@@ -25,6 +25,8 @@ func runClient(socketPath string, repos []string) int {
 		case trigger.EventStarted:
 			slog.Info("triggered run started", "repos", repos,
 				"logs", "full Renovate output is on the container log stream")
+		case trigger.EventDone:
+			// Submit returns the final event instead of passing it here.
 		}
 	})
 	switch {
