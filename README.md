@@ -83,7 +83,7 @@ The scheduler reads these settings once at start, so recreate the container afte
 | `RUN_TIMEOUT` | Longest time one run may take before it is stopped and fails | `1h` |
 | `LOG_LEVEL` | `debug`, `info`, `warn` or `error`. Renovate also takes `trace` and `fatal`. Any other value stops Renovate. Log alert rules need `info` or `debug` | `info` |
 | `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page, `/healthz` and `/readyz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
-| `ALLOWED_HOSTS` | Comma-separated `Host` names or IPs that port serves, such as `renovate-scheduler,192.0.2.10`. Unset serves every `Host`. A request from the container itself is always served. An entry no `Host` can match stops the container at start | _(unset)_ |
+| `ALLOWED_HOSTS` | Comma-separated `Host` names or IPs the port serves, such as `renovate`. Unset, only the container's own requests pass. A bad entry is dropped and logged | _(unset)_ |
 | `GITHUB_APP_ID` | Your GitHub App's ID. With `GITHUB_APP_PRIVATE_KEY_FILE`, every run gets a fresh App installation token instead of `RENOVATE_TOKEN` | _(unset)_ |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Path inside the container to the App's private key file, such as a read-only mount | _(unset)_ |
 | `GITHUB_APP_INSTALLATION_ID` | The installation to use. Unset, the scheduler uses the App's only installation | _(unset)_ |
@@ -116,6 +116,7 @@ The healthcheck reads a health file the scheduler refreshes after each run. Unhe
 - A run fails with `exit status 134` and a `likely_cause` field. Node most likely ran out of heap memory. Set `mem_limit` to 3g or more and keep `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, as [Memory and the package cache](docs/configuration.md#memory-and-the-package-cache) explains.
 - A `docker exec` run fails with `cannot reach the scheduler daemon`. It ran as another user, so run it as the container's user and set Ofelia's `user` label to match.
 - Renovate's PRs fail CI on a stale `go.sum` or `package-lock.json`. The container runs as another user, so see [Running as another user](docs/configuration.md#running-as-another-user).
+- A scrape or a health probe gets `403` with `host_not_allowed`, and the log shows `httpserver: host not allowed` with the `host` it sent. Add that name or address to `ALLOWED_HOSTS`.
 - A run is cut off when the container is recreated. Raise `stop_grace_period` above your slowest run, as [Shutdown](docs/how-it-works.md#shutdown) explains.
 
 ## Monitoring

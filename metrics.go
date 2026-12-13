@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -198,8 +196,8 @@ var runWithOps = httpserver.RunWithOps
 
 // serveOps binds the ops listener on addr and serves reg's page, healthz and
 // readyz on it until ctx ends or stop is called; stop shuts the server down and
-// waits for it. An empty addr opens no listener; a bind or host-list failure is
-// returned and nothing is served.
+// waits for it. An empty addr opens no listener; a bind failure is returned and
+// nothing is served.
 func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Registry, healthz, readyz http.Handler) (stop func(), err error) {
 	ops, err := httpserver.ListenOps(ctx, httpserver.OpsConfig{
 		Metrics:      reg.Handler(),
@@ -211,7 +209,7 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 		Hosts:        hosts,
 	})
 	if err != nil {
-		return nil, opsListenError(ctx, hosts, err)
+		return nil, opsListenError(ctx, err)
 	}
 	bound := ops.Addr()
 	if bound == nil {
@@ -236,13 +234,10 @@ func serveOps(ctx context.Context, addr string, hosts []string, reg *measure.Reg
 // quotes a capped copy of the address; a miswired setting can hold a
 // credential. No arm carries httpserver text or any part of the address, only
 // net's reason (a DNSError's or AddrError's Err, never its Name or Addr), the
-// errno or the context's error, never its cause. Arm order: ALLOWED_HOSTS,
-// DNSError reason, AddrError reason, errno, context;
-// TestOpsListenErrorPrecedence pins every pair.
-func opsListenError(ctx context.Context, hosts []string, err error) error {
-	if _, invalid := httpserver.ParseHostList(hosts); len(invalid) > 0 {
-		return allowedHostsError(invalid)
-	}
+// errno or the context's error, never its cause. Arm order: DNSError reason,
+// AddrError reason, errno, context; TestOpsListenErrorPrecedence pins every
+// pair.
+func opsListenError(ctx context.Context, err error) error {
 	if de, ok := errors.AsType[*net.DNSError](err); ok {
 		return fmt.Errorf("METRICS_LISTEN_ADDR: cannot resolve the address: %s", de.Err)
 	}
@@ -284,17 +279,3 @@ const (
 	unexpectedCloseBracket = "unexpected ']' in address"
 	invalidPort            = "invalid port"
 )
-
-// allowedHostsError names the ALLOWED_HOSTS entries no Host can match by their
-// one-based position, never by their text.
-func allowedHostsError(invalid []int) error {
-	positions := make([]string, len(invalid))
-	for i, idx := range invalid {
-		positions[i] = strconv.Itoa(idx + 1)
-	}
-	noun := "entry"
-	if len(invalid) > 1 {
-		noun = "entries"
-	}
-	return fmt.Errorf("ALLOWED_HOSTS: no Host can match %s %s: give a bare host name or IP address, with no scheme, path or CIDR prefix", noun, strings.Join(positions, ", "))
-}

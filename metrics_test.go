@@ -400,57 +400,43 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 		return fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", textsafe.SanitizeSingleLineBounded(addr, 64), errors.New("a reason no arm classifies"))
 	}
 	const unclassified = "METRICS_LISTEN_ADDR: cannot listen on the address, for a reason this build does not classify"
-	const hostsReason = ": give a bare host name or IP address, with no scheme, path or CIDR prefix"
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 	for _, tc := range []struct {
-		name, secret, setting, want string
-		ctx                         context.Context
-		hosts                       []string
-		err                         error
+		name, secret, want string
+		ctx                context.Context
+		err                error
 	}{
-		{name: "over the 64-byte value bound", secret: patCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(patCanary + ":9470")},
-		{name: "interior control byte", secret: patCanary[:20], setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library("host\x01" + patCanary[:20] + ":9470")},
-		{name: "short clean address", secret: logCanary, setting: "METRICS_LISTEN_ADDR", want: unclassified, err: library(logCanary + ":9470")},
+		{name: "over the 64-byte value bound", secret: patCanary, want: unclassified, err: library(patCanary + ":9470")},
+		{name: "interior control byte", secret: patCanary[:20], want: unclassified, err: library("host\x01" + patCanary[:20] + ":9470")},
+		{name: "short clean address", secret: logCanary, want: unclassified, err: library(logCanary + ":9470")},
 		// A well-formed host:port whose host has no bindable address. Built by
 		// hand because the resolver decides whether a lookup reaches this
 		// branch, so the reason is given without the host:port hint.
 		{
-			name: "no suitable address", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			name: "no suitable address", secret: logCanary,
 			want: "METRICS_LISTEN_ADDR: cannot resolve the address: no suitable address found",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "no suitable address found", Addr: logCanary + ".onion"}},
 		},
 		// The reason a malformed address gives outranks an ended context, so a
 		// bind that fails both ways still says what is wrong with the value.
 		{
-			name: "malformed address after the context ended", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			name: "malformed address after the context ended", secret: logCanary,
 			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: missing port in address; give host:port, such as :9470",
 			ctx:  ended,
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: logCanary}},
 		},
 		{
-			name: "stray closing bracket", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			name: "stray closing bracket", secret: logCanary,
 			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: unexpected ']' in address; give host:port, such as :9470",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "unexpected ']' in address", Addr: logCanary + "]:9470"}},
 		},
 		// An AddrError reason that is not about host:port form gets no
 		// host:port hint.
 		{
-			name: "address reason outside the parse set", secret: logCanary, setting: "METRICS_LISTEN_ADDR",
+			name: "address reason outside the parse set", secret: logCanary,
 			want: "METRICS_LISTEN_ADDR: cannot listen on the address: unknown network",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "unknown network", Addr: logCanary}},
-		},
-		{
-			name: "ALLOWED_HOSTS entries", secret: patCanary, setting: "ALLOWED_HOSTS",
-			want:  "ALLOWED_HOSTS: no Host can match entries 1, 4" + hostsReason,
-			hosts: []string{"https://" + patCanary, "", "renovate", patCanary + "/path"},
-			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entries 1, 4" + hostsReason),
-		},
-		{
-			name: "ALLOWED_HOSTS after the context ended", secret: patCanary, setting: "ALLOWED_HOSTS",
-			want: "ALLOWED_HOSTS: no Host can match entry 1" + hostsReason, ctx: ended,
-			hosts: []string{"https://" + patCanary},
-			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1" + hostsReason),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -459,12 +445,12 @@ func TestOpsListenErrorQuotesNoLibraryText(t *testing.T) {
 			if ctx == nil {
 				ctx = t.Context()
 			}
-			got := opsListenError(ctx, tc.hosts, tc.err).Error()
+			got := opsListenError(ctx, tc.err).Error()
 			if carriesPart(got, tc.secret) {
 				t.Errorf("opsListenError = %q, carries part of the operator value", got)
 			}
-			if !strings.Contains(got, tc.setting) {
-				t.Errorf("opsListenError = %q, does not name %s", got, tc.setting)
+			if !strings.Contains(got, "METRICS_LISTEN_ADDR") {
+				t.Errorf("opsListenError = %q, does not name METRICS_LISTEN_ADDR", got)
 			}
 			if got != tc.want {
 				t.Errorf("opsListenError = %q, want %q", got, tc.want)
@@ -483,30 +469,23 @@ func TestOpsListenErrorPrecedence(t *testing.T) {
 	cancelled, cancel := context.WithCancelCause(t.Context())
 	cancel(cause)
 	type arm struct {
-		name, setting, want string
-		ended               bool
-		hosts               []string
-		err                 error
+		name, want string
+		ended      bool
+		err        error
 	}
 	arms := []arm{
 		{
-			name: "ALLOWED_HOSTS", setting: "ALLOWED_HOSTS",
-			want:  "ALLOWED_HOSTS: no Host can match entry 1: give a bare host name or IP address, with no scheme, path or CIDR prefix",
-			hosts: []string{"https://" + patCanary},
-			err:   errors.New("httpserver: ALLOWED_HOSTS: no Host can match entry 1"),
-		},
-		{
-			name: "DNSError", setting: "METRICS_LISTEN_ADDR",
+			name: "DNSError",
 			want: "METRICS_LISTEN_ADDR: cannot resolve the address: no such host",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: patCanary, IsNotFound: true}},
 		},
 		{
-			name: "AddrError", setting: "METRICS_LISTEN_ADDR",
+			name: "AddrError",
 			want: "METRICS_LISTEN_ADDR: not an address the container can listen on: missing port in address; give host:port, such as :9470",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: patCanary}},
 		},
 		{
-			name: "errno", setting: "METRICS_LISTEN_ADDR",
+			name: "errno",
 			want: "METRICS_LISTEN_ADDR: cannot listen on the address: address already in use",
 			err:  &net.OpError{Op: "listen", Net: "tcp", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRINUSE}},
 		},
@@ -514,23 +493,23 @@ func TestOpsListenErrorPrecedence(t *testing.T) {
 			// The shape httpserver returns when ctx ends during its retry wait:
 			// the cause, wrapped in text quoting the address. The cause holds
 			// the canary too, so a cause carried into the error is caught.
-			name: "context", setting: "METRICS_LISTEN_ADDR", ended: true,
+			name: "context", ended: true,
 			want: "METRICS_LISTEN_ADDR: cannot listen on the address: context canceled",
 			err:  fmt.Errorf("httpserver: METRICS_LISTEN_ADDR %q: %w", patCanary, cause),
 		},
 	}
-	check := func(t *testing.T, ended bool, hosts []string, err error, setting, want string) {
+	check := func(t *testing.T, ended bool, err error, want string) {
 		t.Helper()
 		ctx := t.Context()
 		if ended {
 			ctx = cancelled
 		}
-		got := opsListenError(ctx, hosts, err).Error()
+		got := opsListenError(ctx, err).Error()
 		if carriesPart(got, patCanary) {
 			t.Errorf("opsListenError = %q, carries part of the operator value", got)
 		}
-		if !strings.Contains(got, setting) {
-			t.Errorf("opsListenError = %q, does not name %s", got, setting)
+		if !strings.Contains(got, "METRICS_LISTEN_ADDR") {
+			t.Errorf("opsListenError = %q, does not name METRICS_LISTEN_ADDR", got)
 		}
 		if got != want {
 			t.Errorf("opsListenError = %q, want %q", got, want)
@@ -539,14 +518,14 @@ func TestOpsListenErrorPrecedence(t *testing.T) {
 	for _, a := range arms {
 		t.Run(a.name+" alone", func(t *testing.T) {
 			t.Parallel()
-			check(t, a.ended, a.hosts, a.err, a.setting, a.want)
+			check(t, a.ended, a.err, a.want)
 		})
 	}
 	for i, hi := range arms {
 		for _, lo := range arms[i+1:] {
 			t.Run(hi.name+" over "+lo.name, func(t *testing.T) {
 				t.Parallel()
-				check(t, hi.ended || lo.ended, append(slices.Clone(hi.hosts), lo.hosts...), errors.Join(hi.err, lo.err), hi.setting, hi.want)
+				check(t, hi.ended || lo.ended, errors.Join(hi.err, lo.err), hi.want)
 			})
 		}
 	}

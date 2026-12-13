@@ -50,10 +50,10 @@ func metricsListenAddr() string {
 	return httpserver.ListenAddr(envx.String("METRICS_LISTEN_ADDR"), "")
 }
 
-// allowedHosts is ALLOWED_HOSTS' entries for the ops listener. None serves
-// every Host.
+// allowedHosts gives one blank entry for an unset ALLOWED_HOSTS, which ListenOps
+// skips, so only the container's own requests pass.
 func allowedHosts() []string {
-	return strings.Split(envx.String("ALLOWED_HOSTS"), ",")
+	return httpserver.SplitHostSetting(envx.String("ALLOWED_HOSTS"))
 }
 
 func completedStampPath() string {

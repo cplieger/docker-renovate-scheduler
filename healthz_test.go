@@ -332,28 +332,35 @@ func TestDaemonServesHealthzOnTheMetricsAddress(t *testing.T) {
 	}
 }
 
-// ALLOWED_HOSTS reaches the listener: an unset list serves every Host, a set
-// one refuses an unlisted Host with host_not_allowed, and a malformed entry
-// stops the start naming the setting.
+// ALLOWED_HOSTS reaches the listener: an unset list serves only the
+// container's own requests, a set one refuses an unlisted Host with
+// host_not_allowed, and an entry no Host can match is dropped with one Warn
+// line naming the setting and its zero-based position, never its text, while
+// the other entries still apply.
 func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 	t.Setenv("ALLOWED_HOSTS", " renovate , 192.0.2.10 ")
-	if got := allowedHosts(); len(got) != 2 {
-		t.Fatalf("allowedHosts() = %q, want two entries", got)
+	if got := allowedHosts(); !slices.Equal(got, []string{"renovate", "192.0.2.10"}) {
+		t.Fatalf("allowedHosts() = %q, want [renovate 192.0.2.10]", got)
 	}
+	read := logLines(t)
 	reg := measure.NewRegistry(metricsPrefix)
 	healthz := newHealthz(health.NewStatus(), time.Hour)
 	readyz := newReadyz(new(atomic.Bool))
-	get := func(hosts []string, host string) (int, string) {
+	serve := func(hosts []string) string {
 		t.Helper()
 		addr := freeAddr(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		stop, err := serveOps(ctx, addr, hosts, reg, healthz, readyz)
 		if err != nil {
 			cancel()
-			t.Fatalf("serveOps = %v", err)
+			t.Fatalf("serveOps(%q) = %v", hosts, err)
 		}
 		t.Cleanup(func() { cancel(); stop() })
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/metrics", http.NoBody)
+		return addr
+	}
+	get := func(addr, host string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,17 +373,39 @@ func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(body)
 	}
-	if code, _ := get([]string{""}, "anything.example"); code != http.StatusOK {
-		t.Errorf("an unset ALLOWED_HOSTS answered %d for a foreign Host, want 200", code)
+	unset := serve([]string{""})
+	if code, _ := get(unset, "localhost"); code != http.StatusOK {
+		t.Errorf("an unset ALLOWED_HOSTS answered %d for the container's own request, want 200", code)
 	}
-	if code, _ := get([]string{"renovate"}, "renovate:9470"); code != http.StatusOK {
+	if code, body := get(unset, "anything.example"); code != http.StatusForbidden || !strings.Contains(body, "host_not_allowed") {
+		t.Errorf("an unset ALLOWED_HOSTS answered %d %q for a foreign Host, want 403 host_not_allowed", code, body)
+	}
+	listed := serve([]string{"renovate"})
+	if code, _ := get(listed, "renovate:9470"); code != http.StatusOK {
 		t.Errorf("a listed Host answered %d, want 200", code)
 	}
-	if code, body := get([]string{"renovate"}, "attacker.example"); code != http.StatusForbidden || !strings.Contains(body, "host_not_allowed") {
-		t.Errorf("an unlisted Host answered %d %q, want 403 host_not_allowed", code, body)
+	if code, body := get(listed, "attacker.example"); code != http.StatusForbidden || !strings.Contains(body, "host_not_allowed") || !strings.Contains(body, "ALLOWED_HOSTS") {
+		t.Errorf("an unlisted Host answered %d %q, want 403 host_not_allowed naming ALLOWED_HOSTS", code, body)
 	}
-	if _, err := serveOps(t.Context(), freeAddr(t), []string{"https://bad"}, reg, healthz, readyz); err == nil || !strings.Contains(err.Error(), "ALLOWED_HOSTS") {
-		t.Errorf("a malformed entry gave %v, want an error naming ALLOWED_HOSTS", err)
+	mixed := serve([]string{"https://" + patCanary, "", "renovate", patCanary + "/path"})
+	if code, _ := get(mixed, "renovate"); code != http.StatusOK {
+		t.Errorf("a listed Host beside dropped entries answered %d, want 200", code)
+	}
+	var dropped []string
+	for _, l := range read() {
+		if strings.Contains(l, "dropped the ops host entries") {
+			dropped = append(dropped, l)
+		}
+	}
+	if len(dropped) != 1 {
+		t.Fatalf("dropped-entry lines = %q, want one", dropped)
+	}
+	f := parseLogfmt(t, dropped[0])
+	if f["level"] != "WARN" || f["setting"] != "ALLOWED_HOSTS" || f["positions"] != "[0 3]" {
+		t.Errorf("dropped-entry line = %s, want WARN with setting=ALLOWED_HOSTS positions=[0 3]", dropped[0])
+	}
+	if carriesPart(dropped[0], patCanary) {
+		t.Errorf("dropped-entry line = %s, carries part of an entry", dropped[0])
 	}
 }
 
