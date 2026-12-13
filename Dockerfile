@@ -50,6 +50,10 @@ RUN echo "OS package refresh: ${PKG_REFRESH}" \
 # Owned by the base's non-root user so a fresh bind mount is writable.
 RUN mkdir -p /data && chown 12021:0 /data && chmod 0775 /data
 ENV RENOVATE_BASE_DIR=/data
+# Renovate takes a persisted clone's default branch from its local origin/HEAD,
+# which a plain fetch never moves, so a repository whose default branch changed
+# would keep being read from the old one.
+RUN git config --system fetch.followRemoteHEAD always
 
 # A non-default runtime UID cannot write /opt/containerbase/tools (12021:root),
 # so Renovate's on-demand Go install fails and every Go PR ships a stale go.sum;

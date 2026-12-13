@@ -27,7 +27,7 @@ Renovate reads its whole configuration from its own `RENOVATE_*` variables, a `c
 These settings suit this always-on container:
 
 - `RENOVATE_GITHUB_COM_TOKEN`, a github.com token Renovate uses to fetch changelogs when your platform is not github.com, and to stay under GitHub's rate limit.
-- `RENOVATE_PERSIST_REPO_DATA=true` and `RENOVATE_REPOSITORY_CACHE=enabled`. Later runs then fetch each repository instead of cloning it, and reuse Renovate's caches. Keep `/data` on a volume for this to work.
+- `RENOVATE_PERSIST_REPO_DATA=true` and `RENOVATE_REPOSITORY_CACHE=enabled`. Later runs then fetch each repository instead of cloning it, and reuse Renovate's caches. Keep `/data` on a volume for this to work. The image sets git's `fetch.followRemoteHEAD` to `always`, so a fetch picks up a repository whose default branch changed; Renovate reads the default branch from the kept clone.
 - `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, which keeps the package cache bounded. [Memory and the package cache](#memory-and-the-package-cache) explains why.
 
 The scheduler adds one setting when you have not set it: Renovate runs with `RENOVATE_EXIT_CODE_FOR_ERRORS=true`. Without it, Renovate exits 0 when a repository ends in an error, such as a clone the platform refused. The run is then reported complete and the container stays healthy, even when no repository was processed. With it, the scheduler logs the error as a warning naming its kind, and fails runs once such errors have lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
