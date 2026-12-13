@@ -3,7 +3,7 @@ module github.com/cplieger/docker-renovate-scheduler
 go 1.27.5
 
 require (
-	github.com/cplieger/forgeapi/v3 v3.0.0-dev.56
+	github.com/cplieger/forgeapi/v3 v3.0.0-dev.58
 	github.com/cplieger/go/apptest v1.0.0-dev.11
 	github.com/cplieger/go/envx/v3 v3.0.0-dev.13
 	github.com/cplieger/go/filesafe v1.3.0-dev.3
@@ -23,7 +23,7 @@ require (
 	github.com/VictoriaMetrics/metricsql v0.87.6 // indirect
 	github.com/cplieger/go/errcode v1.0.0-dev.6 // indirect
 	github.com/cplieger/go/httpcache v1.2.0-dev.8 // indirect
-	github.com/cplieger/go/jsonx v1.2.0-dev.6 // indirect
+	github.com/cplieger/go/jsonx v1.2.0-dev.7 // indirect
 	github.com/cplieger/go/pathinside v1.2.0-dev.4 // indirect
 	github.com/cplieger/go/sealed/v2 v2.0.0-dev.5 // indirect
 	github.com/cplieger/go/ssrf/v2 v2.0.0-dev.10 // indirect
