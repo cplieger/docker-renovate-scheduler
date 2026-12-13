@@ -10,10 +10,13 @@ The scheduler reads these environment variables at start. They sit outside the `
 - `RUN_TIMEOUT`, default `1h`, is the longest one Renovate run may take, as a Go duration. A run past it is stopped and fails. A zero or negative value means `1h`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
 - `LOG_LEVEL`, default `info`, is read by the scheduler and by Renovate. Both honor `debug`, `info`, `warn` and `error`. Renovate also accepts `trace` and `fatal`, and the scheduler then logs that it does not recognize the value and uses `info` for its own lines. Any other value, including `warning` and forms such as `warn+1`, stops Renovate from starting. With the built-in schedule the container then never turns healthy. The log alert rules in `alerts/logql.yaml` read an `info` record, so they stop at `warn` or `error`.
 - `METRICS_LISTEN_ADDR`, unset by default, is the address of an optional Prometheus metrics page, as [The metrics page](#the-metrics-page) explains.
+- `ALLOWED_HOSTS`, unset by default, is the comma-separated `Host` names or IP addresses that page answers, as [The metrics page](#the-metrics-page) explains.
 
 ## The metrics page
 
 Set `METRICS_LISTEN_ADDR` to an address the container can listen on, such as `:9470`, and publish that port to reach it from another host. The address then serves `GET /metrics`, the page `alerts/promql.yaml` reads, `GET /healthz`, the same verdict as the healthcheck, and `GET /readyz`, which answers 200 once the container has started and 503 from the start of a shutdown. Unset or empty, the image opens no port. Spaces and invisible characters around the value are ignored.
+
+The page answers a request only when its `Host` is listed in `ALLOWED_HOSTS`, or when the request is made inside the container. There, a loopback name or address (`localhost`, any `127.0.0.0/8` address or `::1`), or the container's own address, passes unlisted. List every name or address your scraper and prober put in the URL, such as `renovate` for `http://renovate:9470/metrics`. A port after the name needs no entry of its own. Any other `Host` gets `403` with the code `host_not_allowed`. An entry that is not a bare host name or IP address with an optional port, such as one with a scheme, path or CIDR prefix, is dropped and never stops the container. One warning at start names `ALLOWED_HOSTS` and the entry's position, counting from 0.
 
 The container listens before its first run. An address it cannot listen on, malformed or already in use, stops it at start with `cannot start the ops listener` and one `daemon stopped` line, and it never falls back to another address. [Monitoring and alerts](monitoring.md#metrics) lists the series.
 

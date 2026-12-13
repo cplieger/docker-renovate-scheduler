@@ -23,7 +23,7 @@ tests:
               instance: renovate:9470
             exp_annotations:
               summary: "docker-renovate-scheduler is not being scraped"
-              description: "No successful scrape for 5m: the container is stopped, crash-looping or refusing to start, or the scrape cannot reach METRICS_LISTEN_ADDR. Check the container's state and its `daemon stopped` line.\n"
+              description: "No successful scrape for 5m: the container is stopped, crash-looping or refusing to start, the scrape cannot reach METRICS_LISTEN_ADDR, or ALLOWED_HOSTS lacks the scrape's host name. Check the container's state and any `daemon stopped` or `httpserver: host not allowed` line.\n"
 
   - name: a target that is gone pages through the absent arm
     interval: 1m
@@ -39,7 +39,7 @@ tests:
               job: renovate
             exp_annotations:
               summary: "docker-renovate-scheduler is not being scraped"
-              description: "No successful scrape for 5m: the container is stopped, crash-looping or refusing to start, or the scrape cannot reach METRICS_LISTEN_ADDR. Check the container's state and its `daemon stopped` line.\n"
+              description: "No successful scrape for 5m: the container is stopped, crash-looping or refusing to start, the scrape cannot reach METRICS_LISTEN_ADDR, or ALLOWED_HOSTS lacks the scrape's host name. Check the container's state and any `daemon stopped` or `httpserver: host not allowed` line.\n"
 
   - name: RenovateRunFailed holds per scope while its last run failed and clears at its next good run
     interval: 1m
