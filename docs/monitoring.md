@@ -65,7 +65,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | --- | --- | --- |
 | `container started` | INFO | `mode`, `interval`, `timeout`, `base_dir`, `startup_run` |
 | `ops listener started` | INFO | `address` |
-| `httpserver: dropped the ops host entries no Host can match; the Host check stays active` | WARN | `setting` (`ALLOWED_HOSTS`), `positions`, each dropped entry's position counting from 0, never its text. The other entries still apply |
+| `httpserver: dropped the ops host entries no Host can match; the Host check stays active` | WARN | `setting` (`ALLOWED_HOSTS`), `positions`, each dropped entry's position counting from 1, never its text. The other entries still apply |
 | `httpserver: host not allowed` | WARN | `host`, `reason`, `remote`, `request_id`. A request whose `Host` is not in `ALLOWED_HOSTS` got `403`, so add the name if it is your scraper or prober |
 | `ops listener stopped` | ERROR | `address`, `error`. `/metrics`, `/healthz` and `/readyz` stop answering, while the scheduler keeps running |
 | `github auth mode` | INFO | `mode` (`app` or `token`), and `app_id` and `installation_id` for an App |

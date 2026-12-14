@@ -401,8 +401,8 @@ func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 		t.Fatalf("dropped-entry lines = %q, want one", dropped)
 	}
 	f := parseLogfmt(t, dropped[0])
-	if f["level"] != "WARN" || f["setting"] != "ALLOWED_HOSTS" || f["positions"] != "[0 3]" {
-		t.Errorf("dropped-entry line = %s, want WARN with setting=ALLOWED_HOSTS positions=[0 3]", dropped[0])
+	if f["level"] != "WARN" || f["setting"] != "ALLOWED_HOSTS" || f["positions"] != "[1 4]" {
+		t.Errorf("dropped-entry line = %s, want WARN with setting=ALLOWED_HOSTS positions=[1 4]", dropped[0])
 	}
 	if carriesPart(dropped[0], patCanary) {
 		t.Errorf("dropped-entry line = %s, carries part of an entry", dropped[0])
