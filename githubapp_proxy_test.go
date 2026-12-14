@@ -77,7 +77,7 @@ func TestLoadAppConfig_ASocks5hProxyIsRefusedNamingItsVariableAndNotItsValue(t *
 		t.Run(tt.name, func(t *testing.T) {
 			setProxyEnv(t, tt.env)
 
-			app, err := loadAppConfig()
+			app, err := loadAppConfig(t.Context())
 
 			if err == nil {
 				t.Fatalf("loadAppConfig() = %+v, nil, want a socks5h refusal", app)
@@ -108,7 +108,7 @@ func TestLoadAppConfig_TwoSpellingsOfAProxyVariableThatDifferAreRefused(t *testi
 		t.Run(tt.name, func(t *testing.T) {
 			setProxyEnv(t, map[string]string{tt.upper: tt.upperValue, tt.lower: tt.lowerValue})
 
-			app, err := loadAppConfig()
+			app, err := loadAppConfig(t.Context())
 
 			if err == nil {
 				t.Fatalf("loadAppConfig() = %+v, nil, want a refusal of %s and %s", app, tt.upper, tt.lower)
@@ -217,7 +217,7 @@ func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T)
 		t.Run(tt.key+" "+tt.reason.String(), func(t *testing.T) {
 			setProxyEnv(t, map[string]string{tt.key: tt.value})
 
-			app, err := loadAppConfig()
+			app, err := loadAppConfig(t.Context())
 
 			if err == nil {
 				t.Fatalf("loadAppConfig() = %+v, nil, want a refusal of %s", app, tt.key)
@@ -329,7 +329,7 @@ func TestLoadAppConfig_AProxyWithNoPortIsDialledOnItsSchemesDefault(t *testing.T
 // loadProxyConfig loads t's App settings.
 func loadProxyConfig(t *testing.T) *appConfig {
 	t.Helper()
-	app, err := loadAppConfig()
+	app, err := loadAppConfig(t.Context())
 	if err != nil || app == nil {
 		t.Fatalf("loadAppConfig() = %v, %v, want App settings", app, err)
 	}

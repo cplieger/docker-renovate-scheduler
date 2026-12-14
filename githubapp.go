@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -18,6 +16,7 @@ import (
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/envx/v3"
+	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/httpclient/v2"
 	"github.com/cplieger/go/masked"
 )
@@ -59,10 +58,6 @@ type appConfig struct {
 	installationID int64 // 0 resolves the App's single installation at first use
 }
 
-// loadAppConfig reads the App settings. Absent settings return (nil, nil);
-// partial or unusable settings return an error so the daemon stops at start.
-// No error quotes a setting's value: a miswired container can hold a token or
-// the key itself in any of them.
 // appConfigured reports whether any GitHub App setting is set, the test
 // loadAppConfig makes before it validates them. The health probe uses it to
 // size the lease without reading the key: a set but invalid configuration
@@ -73,7 +68,11 @@ func appConfigured() bool {
 		envx.String(envAppKeyFile) != ""
 }
 
-func loadAppConfig() (*appConfig, error) {
+// loadAppConfig reads the App settings. Absent settings return (nil, nil);
+// partial or unusable settings return an error so the daemon stops at start.
+// No error quotes a setting's value: a miswired container can hold a token or
+// the key itself in any of them.
+func loadAppConfig(ctx context.Context) (*appConfig, error) {
 	if envx.String(envAppKeyInline) != "" {
 		return nil, fmt.Errorf("%s is not read: put the private key in a file and set %s to its path", envAppKeyInline, envAppKeyFile)
 	}
@@ -98,8 +97,16 @@ func loadAppConfig() (*appConfig, error) {
 		return nil, notPositiveInt(envAppID)
 	case instSet && instID <= 0:
 		return nil, notPositiveInt(envAppInstallationID)
+	case strings.ContainsAny(keyPath, "\r\n") || strings.Contains(keyPath, "-----BEGIN"):
+		return nil, fmt.Errorf("%s holds key material, not a path: put the key in a file and set %s to that file's path", envAppKeyFile, envAppKeyFile)
 	}
-	key, err := readAppKey(keyPath, appID)
+	// envAppKeyFile is envAppKeyInline's _FILE companion, which SecretFilePath
+	// resolves: a blank, unclean or ".." path is refused, naming the setting.
+	path, _, err := envx.SecretFilePath(envAppKeyInline)
+	if err != nil {
+		return nil, err
+	}
+	key, err := readAppKey(ctx, path, appID)
 	if err != nil {
 		return nil, err
 	}
@@ -202,38 +209,19 @@ func notPositiveInt(key string) error {
 }
 
 // readAppKey reads the App's private key file, GitHub's PKCS#1 download or
-// PKCS#8, as the key of the App GitHub names by appID. Errors name neither the
-// path nor the content.
-func readAppKey(path string, appID int) (*creds.AppKey, error) {
-	if strings.ContainsAny(path, "\r\n") || strings.Contains(path, "-----BEGIN") {
-		return nil, fmt.Errorf("%s holds key material, not a path: put the key in a file and set %s to that file's path", envAppKeyFile, envAppKeyFile)
-	}
-	f, err := os.Open(path)
+// PKCS#8, as the key of the App GitHub names by appID. ReadBounded refuses a
+// relative path and anything but a regular file, and its errors never render
+// the path; the parse errors name no content.
+func readAppKey(ctx context.Context, path string, appID int) (*creds.AppKey, error) {
+	raw, err := filesafe.ReadBounded(ctx, path, maxKeyFileBytes)
 	if err != nil {
-		return nil, keyFileError("open", err)
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
-	if err != nil {
-		return nil, keyFileError("read", err)
-	}
-	if len(raw) > maxKeyFileBytes {
-		return nil, fmt.Errorf("%s: the file is larger than %d bytes, not a private key", envAppKeyFile, maxKeyFileBytes)
+		return nil, fmt.Errorf("%s: %w", envAppKeyFile, err)
 	}
 	key, err := creds.ParseAppKeyPEM(strconv.Itoa(appID), raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", envAppKeyFile, err)
 	}
 	return key, nil
-}
-
-// keyFileError drops the path an *fs.PathError carries, since a miswired
-// setting can put a credential where the path belongs.
-func keyFileError(op string, err error) error {
-	if pe, ok := errors.AsType[*fs.PathError](err); ok {
-		err = pe.Err
-	}
-	return fmt.Errorf("%s: cannot %s the file: %w", envAppKeyFile, op, err)
 }
 
 // newAppSource builds the token source of app's installation on github.com,

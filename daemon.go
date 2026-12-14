@@ -79,7 +79,7 @@ var newTokenSource = newAppSource
 func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandRunner) error {
 	warnIfRootlessCacheUnwritable()
 
-	app, err := loadAppConfig()
+	app, err := loadAppConfig(ctx)
 	var tokens *creds.AppSource
 	if err == nil && app != nil {
 		tokens, err = newTokenSource(app)
