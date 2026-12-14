@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -85,9 +84,9 @@ func nextEvent(t *testing.T, dec *json.Decoder) trigger.Event {
 // cross-process design could lose (scope) or not replay at all (env).
 func TestServer_ForwardsScopeAndEnvironmentToTheRun(t *testing.T) {
 	var argsLog [][]string
-	runner := func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+	runner := func(ctx context.Context, _ string, args ...string) *scheduler.Command {
 		argsLog = append(argsLog, append([]string(nil), args...))
-		return exec.CommandContext(ctx, "sh", "-c", `[ "$RENOVATE_TEST_MARKER" = "from-client" ]`)
+		return newTestCommand(ctx, "sh", "-c", `[ "$RENOVATE_TEST_MARKER" = "from-client" ]`)
 	}
 	sock := startTestServer(t, runner)
 

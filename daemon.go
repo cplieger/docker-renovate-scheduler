@@ -20,8 +20,6 @@ import (
 	"github.com/cplieger/go/scheduler/v3/trigger"
 )
 
-var errContainmentLost = errors.New("renovate run process group survived the kill sweep")
-
 const (
 	containmentLostReason = "failed: run process group survived the kill sweep; scheduler halting"
 	queueCapacity         = 16
@@ -341,7 +339,7 @@ func (d *daemon) execute(runCtx context.Context, shutdown <-chan struct{}, j *tr
 		slog.Error("halting run admission: renovate run process group survived the kill sweep",
 			"trigger", j.Trigger)
 		d.finish(j, start, runVerdict{result: resultContained, reason: containmentLostReason, exitCode: res.exitCode})
-		d.fatal <- errContainmentLost
+		d.fatal <- res.err
 		return
 	}
 	ok := res.outcome == runComplete

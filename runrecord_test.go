@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -106,8 +105,8 @@ func seamResult(res runResult) func(t *testing.T, d *daemon) {
 
 func shellRunner(script string) func(t *testing.T, d *daemon) {
 	return func(_ *testing.T, d *daemon) {
-		d.newCmd = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, "sh", "-c", script)
+		d.newCmd = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
+			return newTestCommand(ctx, "sh", "-c", script)
 		}
 	}
 }
@@ -161,7 +160,9 @@ var runPaths = []runPath{
 	{name: "renovate aborts", setup: shellRunner("exit 134"), completed: true, result: resultAborted, exitCode: 134},
 	{name: "renovate cannot start", setup: func(t *testing.T, d *daemon) {
 		missing := filepath.Join(t.TempDir(), "missing")
-		d.newCmd = func(ctx context.Context, _ string, _ ...string) *exec.Cmd { return exec.CommandContext(ctx, missing) }
+		d.newCmd = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
+			return newTestCommand(ctx, missing)
+		}
 	}, completed: true, result: resultStartFailed, exitCode: noExitCode},
 	{name: "run past RUN_TIMEOUT", setup: func(t *testing.T, d *daemon) {
 		shellRunner("sleep 30")(t, d)
@@ -169,7 +170,7 @@ var runPaths = []runPath{
 	}, completed: true, result: resultTimedOut, exitCode: noExitCode},
 	{name: "repository error inside the grace", setup: shellRunner("exit 7"), completed: true, result: resultRepositoryError, exitCode: 7, ok: true, tolerated: true, healthy: true},
 	{name: "repository error past the grace", setup: pastGrace(shellRunner("exit 7")), completed: true, result: resultRepositoryError, exitCode: 7},
-	{name: "process group survives", setup: seamResult(runResult{outcome: runContained, exitCode: 0}), completed: true, result: resultContained},
+	{name: "process group survives", setup: seamResult(runResult{err: scheduler.ErrGroupSurvived, outcome: runContained, exitCode: 0}), completed: true, result: resultContained},
 	{name: "base directory unwritable", setup: func(t *testing.T, _ *daemon) {
 		file := filepath.Join(t.TempDir(), "not-a-dir")
 		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
@@ -449,7 +450,7 @@ func TestRunDaemonErrorReturnsLogDaemonStopped(t *testing.T) {
 }
 
 // runContainedDaemon runs the daemon until a run's process group survives
-// the sweep, which stops the daemon with an error.
+// its stop, which stops the daemon with an error.
 func runContainedDaemon(t *testing.T, sock string) error {
 	t.Helper()
 	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
@@ -458,7 +459,7 @@ func runContainedDaemon(t *testing.T, sock string) error {
 	}
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-		return runResult{outcome: runContained}
+		return runResult{err: scheduler.ErrGroupSurvived, outcome: runContained}
 	}
 	done := make(chan error, 1)
 	go func() { done <- d.run(t.Context(), ln, sock, time.Hour, false, time.Time{}) }()
