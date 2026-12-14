@@ -182,7 +182,7 @@ func TestLoadAppConfig(t *testing.T) {
 		{name: "zero App ID", env: map[string]string{envAppID: "0", envAppKeyFile: "@key"}, wantErr: "positive integer"},
 		{name: "negative installation ID", env: map[string]string{envAppID: "1", envAppInstallationID: "-3", envAppKeyFile: "@key"}, wantErr: "positive integer"},
 		{name: "inline key is refused", env: map[string]string{envAppKeyInline: "-----BEGIN RSA PRIVATE KEY-----"}, wantErr: "put the private key in a file"}, // gitleaks:allow (PEM header only, no key)
-		{name: "missing key file", env: map[string]string{envAppID: "1", envAppKeyFile: "/nonexistent/app.pem"}, wantErr: "no such file"},
+		{name: "missing key file", env: map[string]string{envAppID: "1", envAppKeyFile: "/nonexistent/drs-canary-5f1e9b7c/app.pem"}, wantErr: "no such file"},
 		{name: "key file that is not PEM", env: map[string]string{envAppID: "1", envAppKeyFile: "@garbage"}, wantErr: envAppKeyFile + ": " + forgeapi.CodeAppKeyInvalid},
 		{name: "PEM pasted as the key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n"}, wantErr: "holds key material"},
 		{name: "blank key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "  "}, wantErr: envAppKeyFile + ": secret file path is blank"},
@@ -204,6 +204,7 @@ func TestLoadAppConfig(t *testing.T) {
 			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
 				t.Setenv(k, "")
 			}
+			var keyPath string
 			for k, v := range tt.env {
 				switch v {
 				case "@key":
@@ -215,6 +216,9 @@ func TestLoadAppConfig(t *testing.T) {
 				case "@dir":
 					v = t.TempDir()
 				}
+				if k == envAppKeyFile {
+					keyPath = v
+				}
 				t.Setenv(k, v)
 			}
 
@@ -223,6 +227,9 @@ func TestLoadAppConfig(t *testing.T) {
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("loadAppConfig() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				if strings.TrimSpace(keyPath) != "" && strings.Contains(err.Error(), keyPath) {
+					t.Errorf("loadAppConfig() error = %q, which quotes the %s path", err, envAppKeyFile)
 				}
 				return
 			}
