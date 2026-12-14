@@ -135,7 +135,9 @@ func TestRunRenovateOnce_EnvCarriesChildOverrides(t *testing.T) {
 	}
 }
 
-// DUMB_INIT_SETSID=0 keeps descendants in the runner's process group.
+// DUMB_INIT_SETSID=0 keeps descendants in the runner's process group. The
+// payload ignores SIGTERM, so only the KILL escalation ends it, and the run
+// must still report its timeout.
 func TestRunRenovateOnce_TimeoutKillsSessionEscapedDescendants(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("setsid"); err != nil {
@@ -147,7 +149,7 @@ func TestRunRenovateOnce_TimeoutKillsSessionEscapedDescendants(t *testing.T) {
 	// (stays in the scheduler's group). Default branch: setsid -w detaches
 	// it into a new session, exactly like unfixed dumb-init.
 	const fakeDumbInit = `if [ "$DUMB_INIT_SETSID" = "0" ]; then
-	exec sh -c 'echo $$ > "$0"; exec sleep 30' "$1"
+	exec sh -c 'trap "" TERM; echo $$ > "$0"; exec sleep 30' "$1"
 fi
 exec setsid -w sh -c 'echo $$ > "$0"; exec sleep 30' "$1"`
 	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
@@ -156,8 +158,8 @@ exec setsid -w sh -c 'echo $$ > "$0"; exec sleep 30' "$1"`
 		return cmd
 	}
 
-	if got := runRenovateOnce(t.Context(), 500*time.Millisecond, "test", runPayload{}, runner).outcome; got == runComplete {
-		t.Fatal("runRenovateOnce().outcome = runComplete for a run that exceeded the timeout, want a failure outcome")
+	if got := runRenovateOnce(t.Context(), 500*time.Millisecond, "test", runPayload{}, runner).outcome; got != runTimedOut {
+		t.Fatalf("runRenovateOnce().outcome = %v for a run that exceeded the timeout, want runTimedOut", got)
 	}
 
 	raw, err := os.ReadFile(pidPath)
@@ -508,16 +510,21 @@ func TestRunRenovateOnce_ChildGetsExitCodesForErrors(t *testing.T) {
 // process group outlives its stop, whatever Renovate's exit: the run reports
 // runContained with Wait's error, so daemon.execute halts admission and stops
 // the daemon, and a clean exit writes no "renovate run complete" record, which
-// the image smoke test reads as success. Serial: swaps slog.Default.
+// the image smoke test reads as success. A timed-out run never releases its
+// leader, so the deadline ends it. Serial: swaps slog.Default.
 func TestRunRenovateOnce_SurvivingGroupReportsContainment(t *testing.T) {
 	tests := []struct {
 		name     string
 		code     int
+		timeout  time.Duration
+		wantExit int
 		complete int
 		failed   int
+		timedOut int
 	}{
-		{name: "clean exit", code: 0, complete: 0, failed: 0},
-		{name: "non-zero exit", code: 1, complete: 0, failed: 1},
+		{name: "clean exit", code: 0, timeout: time.Minute, wantExit: 0},
+		{name: "non-zero exit", code: 1, timeout: time.Minute, wantExit: 1, failed: 1},
+		{name: "timed out", code: 0, timeout: 2 * time.Second, wantExit: -1, timedOut: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -526,10 +533,12 @@ func TestRunRenovateOnce_SurvivingGroupReportsContainment(t *testing.T) {
 
 			resultCh := make(chan runResult, 1)
 			go func() {
-				resultCh <- runRenovateOnce(t.Context(), time.Minute, "test", runPayload{}, runner)
+				resultCh <- runRenovateOnce(t.Context(), tt.timeout, "test", runPayload{}, runner)
 			}()
 			joinZombie(t, leaderPid())
-			release()
+			if tt.timedOut == 0 {
+				release()
+			}
 
 			got := <-resultCh
 			if got.outcome != runContained {
@@ -538,14 +547,17 @@ func TestRunRenovateOnce_SurvivingGroupReportsContainment(t *testing.T) {
 			if !errors.Is(got.err, scheduler.ErrGroupSurvived) {
 				t.Errorf("runRenovateOnce().err = %v, want it to match scheduler.ErrGroupSurvived, which the daemon stops with", got.err)
 			}
-			if got.exitCode != tt.code {
-				t.Errorf("runRenovateOnce().exitCode = %d, want Renovate's own %d", got.exitCode, tt.code)
+			if got.exitCode != tt.wantExit {
+				t.Errorf("runRenovateOnce().exitCode = %d, want %d", got.exitCode, tt.wantExit)
 			}
 			if n := rec.CountLevel(slog.LevelInfo, "renovate run complete"); n != tt.complete {
 				t.Errorf("INFO records matching %q = %d, want %d; captured: %v", "renovate run complete", n, tt.complete, rec.Messages())
 			}
 			if n := rec.CountLevel(slog.LevelError, "renovate run failed"); n != tt.failed {
 				t.Errorf("ERROR records matching %q = %d, want %d; captured: %v", "renovate run failed", n, tt.failed, rec.Messages())
+			}
+			if n := rec.CountLevel(slog.LevelError, "renovate run timed out"); n != tt.timedOut {
+				t.Errorf("ERROR records matching %q = %d, want %d; captured: %v", "renovate run timed out", n, tt.timedOut, rec.Messages())
 			}
 		})
 	}

@@ -88,7 +88,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `renovate run timed out` | ERROR | `trigger`, `duration_ms`, `timeout` |
 | `base directory preflight failed` | ERROR | `path`, `error`, `hint` |
 | `cannot start the ops listener` | ERROR | `error`. The container stops |
-| `halting run admission: renovate run process group survived the kill sweep` | ERROR | `trigger` |
+| `halting run admission: renovate run process group survived its stop` | ERROR | `trigger` |
 | `trigger request rejected` | WARN | `repos`, `reason` |
 | `run cancelled by shutdown` | WARN | `stage`, `trigger`, `repos` |
 | `http` | INFO, or DEBUG for `/metrics`, `/healthz` and `/readyz` | `method`, `path`, `status`, `duration_ms`, `request_id`. One line per request to the metrics listener |

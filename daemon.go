@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	containmentLostReason = "failed: run process group survived the kill sweep; scheduler halting"
+	containmentLostReason = "failed: run process group survived its stop; scheduler halting"
 	queueCapacity         = 16
 	// The built-in schedule's trigger names; docs/monitoring.md publishes them.
 	triggerStartup  = "startup"
@@ -285,7 +285,7 @@ func (d *daemon) runJobs(shutdownCtx context.Context) {
 	for j := range d.queue.Jobs() {
 		switch {
 		case d.halted:
-			slog.Warn("run cancelled: a prior run's process group survived the kill sweep",
+			slog.Warn("run cancelled: a prior run's process group survived its stop",
 				"trigger", j.Trigger, "repos", j.Payload.Repos)
 			j.Finish(trigger.Result{OK: false, Reason: containmentLostReason})
 		case shutdownCtx.Err() != nil:
@@ -336,7 +336,7 @@ func (d *daemon) execute(runCtx context.Context, shutdown <-chan struct{}, j *tr
 		d.halted = true
 		// A contained scheduled run leaves the next boot due.
 		d.recordScheduled(j.Trigger, false)
-		slog.Error("halting run admission: renovate run process group survived the kill sweep",
+		slog.Error("halting run admission: renovate run process group survived its stop",
 			"trigger", j.Trigger)
 		d.finish(j, start, runVerdict{result: resultContained, reason: containmentLostReason, exitCode: res.exitCode})
 		d.fatal <- res.err
