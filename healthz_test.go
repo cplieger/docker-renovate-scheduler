@@ -429,9 +429,9 @@ func getReadyz(t *testing.T, client *http.Client, method, url string) (int, http
 	return resp.StatusCode, resp.Header, string(body)
 }
 
-// TestServeOpsServesReadyz pins /readyz on METRICS_LISTEN_ADDR: 503 while the
-// daemon is not ready, an empty 200 once it is, to GET and HEAD alike, never
-// cached, and 503 again once ready clears.
+// TestServeOpsServesReadyz pins /readyz on METRICS_LISTEN_ADDR: 503 with
+// reasonStopping while the daemon is not ready, 200 {"status":"ok"} once it
+// is, to GET and HEAD alike, never cached, and 503 again once ready clears.
 func TestServeOpsServesReadyz(t *testing.T) {
 	var ready atomic.Bool
 	addr := freeAddr(t)
@@ -448,13 +448,17 @@ func TestServeOpsServesReadyz(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	url := "http://" + addr + "/readyz"
 
-	if code, _, _ := getReadyz(t, client, http.MethodGet, url); code != http.StatusServiceUnavailable {
-		t.Errorf("GET /readyz before ready = %d, want 503", code)
+	code, _, raw := getReadyz(t, client, http.MethodGet, url)
+	var body healthzBody
+	if err := json.Unmarshal([]byte(raw), &body); err != nil || code != http.StatusServiceUnavailable ||
+		body.Status != "unhealthy" || !slices.Equal(body.Reasons, []string{reasonStopping}) {
+		t.Errorf("GET /readyz before ready = %d %q, want 503 listing only %q", code, raw, reasonStopping)
 	}
 	ready.Store(true)
-	code, header, body := getReadyz(t, client, http.MethodGet, url)
-	if code != http.StatusOK || body != "" {
-		t.Errorf("GET /readyz once ready = %d %q, want 200 with no body", code, body)
+	code, header, raw := getReadyz(t, client, http.MethodGet, url)
+	body = healthzBody{}
+	if err := json.Unmarshal([]byte(raw), &body); err != nil || code != http.StatusOK || body.Status != "ok" || body.Reasons != nil {
+		t.Errorf(`GET /readyz once ready = %d %q, want 200 {"status":"ok"}`, code, raw)
 	}
 	if got := header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("GET /readyz Cache-Control = %q, want no-store", got)
