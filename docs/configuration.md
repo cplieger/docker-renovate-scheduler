@@ -44,7 +44,7 @@ On github.com, Renovate can run with a GitHub App installation token instead of 
 Set these three settings on the container:
 
 - `GITHUB_APP_ID`, the App ID from the App's settings page.
-- `GITHUB_APP_PRIVATE_KEY_FILE`, the path inside the container to the App's private key, the `.pem` file GitHub generates. Mount it read-only, as a Docker secret or a bind mount, readable by the container's user. The scheduler reads the key from this file only. Putting the key itself in `GITHUB_APP_PRIVATE_KEY` stops the container at start.
+- `GITHUB_APP_PRIVATE_KEY_FILE`, the absolute path inside the container to the App's private key, the `.pem` file GitHub generates. Mount it read-only, as a Docker secret or a bind mount, readable by the container's user. The scheduler reads the key from this file only. Putting the key itself in `GITHUB_APP_PRIVATE_KEY` stops the container at start.
 - `GITHUB_APP_INSTALLATION_ID`, optional. When unset, the first run looks up the App's installations and uses the only one. With more than one, that run fails and its log line says how many there are, so set the ID.
 
 ```yaml
@@ -71,7 +71,7 @@ The token requests go through the proxy in `https_proxy` (or `HTTPS_PROXY`), unl
 
 A proxy with no port is reached on its scheme's default: 80 for `http`, 443 for `https`, 1080 for `socks5`. A `socks5h://` proxy in `HTTPS_PROXY` or `https_proxy` stops the container at start with an error naming the variable, since forgeapi and the fleet refuse that scheme: use `socks5://`. A proxy value must be a full `http://`, `https://` or `socks5://` URL (`http_proxy` also takes `socks5h://`) with a host, a port from 1 to 65535 or none, and nothing after it but an optional `/`. Any other value, a bare `host:port` included, stops the container at start with `github app configuration invalid` and an error naming the variable and the rule it breaks, such as `no_scheme`, never the value. Renovate reads the same variables for its own requests.
 
-The settings are checked at start. The container stops with `github app configuration invalid` when the key file is missing or unreadable, when it holds no RSA private key of at least 2048 bits, or when only one of the two required settings is set. It also stops when `GITHUB_APP_PRIVATE_KEY_FILE` holds the key itself instead of a path.
+The settings are checked at start. The container stops with `github app configuration invalid` when the key file is missing or unreadable, when it is not a regular file (a named pipe or a directory, say), when it is larger than 64 KiB, when it holds no RSA private key of at least 2048 bits, or when only one of the two required settings is set. It also stops when `GITHUB_APP_PRIVATE_KEY_FILE` holds the key itself instead of a path, or a path that is blank, relative or not clean (with a `..` component, a doubled `/` or a trailing `/`).
 
 These errors never quote a setting's value or the key file's content, in case a token or the key ended up in the wrong place. The `github auth mode` line at start says which mode is in use and does not name the key file. Leave all three settings unset to keep `RENOVATE_TOKEN`.
 

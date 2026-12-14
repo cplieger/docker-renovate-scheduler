@@ -85,7 +85,7 @@ The scheduler reads these settings once at start, so recreate the container afte
 | `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page, `/healthz` and `/readyz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
 | `ALLOWED_HOSTS` | Comma-separated `Host` names or IPs the port serves, such as `renovate`. Unset, only the container's own requests pass. A bad entry is dropped and logged | _(unset)_ |
 | `GITHUB_APP_ID` | Your GitHub App's ID. With `GITHUB_APP_PRIVATE_KEY_FILE`, every run gets a fresh App installation token instead of `RENOVATE_TOKEN` | _(unset)_ |
-| `GITHUB_APP_PRIVATE_KEY_FILE` | Path inside the container to the App's private key file, such as a read-only mount | _(unset)_ |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | Absolute path inside the container to the App's private key file, such as a read-only mount | _(unset)_ |
 | `GITHUB_APP_INSTALLATION_ID` | The installation to use. Unset, the scheduler uses the App's only installation | _(unset)_ |
 
 Leave the three `GITHUB_APP_*` settings unset to keep using `RENOVATE_TOKEN`. [GitHub App authentication](docs/configuration.md#github-app-authentication) explains when an App is worth it and how to set one up. [Settings](docs/configuration.md#settings) says how the scheduler treats `trace` and `fatal`.

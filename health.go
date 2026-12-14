@@ -49,14 +49,12 @@ func newHealthz(st *health.Status, lease time.Duration) http.Handler {
 	)
 }
 
-// newReadyz serves /readyz: an empty 200 while ready holds, 503 otherwise. It
-// never reads GitHub, so an outage there cannot take the container out of
-// service.
+// reasonStopping is the reason /readyz lists. The ops listener opens only
+// after ready is set, so the one not-ready state it can report is a shutdown.
+const reasonStopping = "the container is shutting down"
+
+// newReadyz serves /readyz from ready alone. It never reads GitHub, so an
+// outage there cannot take the container out of service.
 func newReadyz(ready *atomic.Bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if !ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-	})
+	return health.CheckHandler(health.Check{Signal: health.SignalFunc(ready.Load), Reason: reasonStopping})
 }

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"maps"
@@ -23,12 +24,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
+	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/measure/v3"
 	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
@@ -179,9 +182,14 @@ func TestLoadAppConfig(t *testing.T) {
 		{name: "zero App ID", env: map[string]string{envAppID: "0", envAppKeyFile: "@key"}, wantErr: "positive integer"},
 		{name: "negative installation ID", env: map[string]string{envAppID: "1", envAppInstallationID: "-3", envAppKeyFile: "@key"}, wantErr: "positive integer"},
 		{name: "inline key is refused", env: map[string]string{envAppKeyInline: "-----BEGIN RSA PRIVATE KEY-----"}, wantErr: "put the private key in a file"}, // gitleaks:allow (PEM header only, no key)
-		{name: "missing key file", env: map[string]string{envAppID: "1", envAppKeyFile: "/nonexistent/app.pem"}, wantErr: "no such file"},
+		{name: "missing key file", env: map[string]string{envAppID: "1", envAppKeyFile: "/nonexistent/drs-canary-5f1e9b7c/app.pem"}, wantErr: "no such file"},
 		{name: "key file that is not PEM", env: map[string]string{envAppID: "1", envAppKeyFile: "@garbage"}, wantErr: envAppKeyFile + ": " + forgeapi.CodeAppKeyInvalid},
 		{name: "PEM pasted as the key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n"}, wantErr: "holds key material"},
+		{name: "blank key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "  "}, wantErr: envAppKeyFile + ": secret file path is blank"},
+		{name: "key file path with a .. component", env: map[string]string{envAppID: "1", envAppKeyFile: "/run/secrets/../app.pem"}, wantErr: envAppKeyFile + ": secret file path rejected"},
+		{name: "relative key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "app.pem"}, wantErr: envAppKeyFile + ": filesafe: unsafe path: not absolute"},
+		{name: "directory as the key file", env: map[string]string{envAppID: "1", envAppKeyFile: "@dir"}, wantErr: envAppKeyFile + ": filesafe: not a regular file"},
+		{name: "key file over the size cap", env: map[string]string{envAppID: "1", envAppKeyFile: "@big"}, wantErr: envAppKeyFile + ": filesafe: file too large"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -189,24 +197,39 @@ func TestLoadAppConfig(t *testing.T) {
 			if err := os.WriteFile(garbage, []byte("not a key"), 0o600); err != nil {
 				t.Fatalf("write garbage key: %v", err)
 			}
+			big := filepath.Join(t.TempDir(), "big.pem")
+			if err := os.WriteFile(big, make([]byte, maxKeyFileBytes+1), 0o600); err != nil {
+				t.Fatalf("write oversized key: %v", err)
+			}
 			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
 				t.Setenv(k, "")
 			}
+			var keyPath string
 			for k, v := range tt.env {
 				switch v {
 				case "@key":
 					v = writeKeyFile(t, tt.keyPKCS8)
 				case "@garbage":
 					v = garbage
+				case "@big":
+					v = big
+				case "@dir":
+					v = t.TempDir()
+				}
+				if k == envAppKeyFile {
+					keyPath = v
 				}
 				t.Setenv(k, v)
 			}
 
-			app, err := loadAppConfig()
+			app, err := loadAppConfig(t.Context())
 
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("loadAppConfig() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				if strings.TrimSpace(keyPath) != "" && strings.Contains(err.Error(), keyPath) {
+					t.Errorf("loadAppConfig() error = %q, which quotes the %s path", err, envAppKeyFile)
 				}
 				return
 			}
@@ -254,7 +277,7 @@ func TestReadAppKey_ErrorNeverEchoesTheFileContent(t *testing.T) {
 				t.Fatalf("write key file: %v", err)
 			}
 
-			_, err := readAppKey(path, testAppID)
+			_, err := readAppKey(t.Context(), path, testAppID)
 			if err == nil {
 				t.Fatal("readAppKey() error = nil for an unusable key file, want a failure")
 			}
@@ -262,6 +285,47 @@ func TestReadAppKey_ErrorNeverEchoesTheFileContent(t *testing.T) {
 				t.Errorf("readAppKey() error = %q, which echoes file content", err)
 			}
 		})
+	}
+}
+
+// TestLoadAppConfig_FIFOKeyFileIsRefusedWithoutBlocking puts a named pipe
+// with no writer at the key path: opening one for reading blocks until a
+// writer arrives, so a read that waited would hang the daemon's start.
+func TestLoadAppConfig_FIFOKeyFileIsRefusedWithoutBlocking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.pem")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	for _, k := range []string{envAppInstallationID, envAppKeyInline} {
+		t.Setenv(k, "")
+	}
+	t.Setenv(envAppID, "4242")
+	t.Setenv(envAppKeyFile, path)
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := loadAppConfig(t.Context())
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, filesafe.ErrNotRegular) {
+			t.Fatalf("loadAppConfig() error = %v, want filesafe.ErrNotRegular", err)
+		}
+		if !strings.HasPrefix(err.Error(), envAppKeyFile+": ") {
+			t.Errorf("loadAppConfig() error = %q, want it to name %s", err, envAppKeyFile)
+		}
+		if strings.Contains(err.Error(), path) {
+			t.Errorf("loadAppConfig() error = %q, which quotes the path", err)
+		}
+	case <-time.After(5 * time.Second):
+		// Opening the FIFO's write end releases a reader blocked in open, so
+		// the goroutine ends before the test does.
+		if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = w.Close()
+		}
+		t.Fatal("loadAppConfig() blocked on a FIFO at the key path")
 	}
 }
 

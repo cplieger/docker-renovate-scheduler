@@ -158,7 +158,7 @@ Renovate's `Repository finished` line names the repository and its `result`, suc
 | Route | Method | Port | Login | Answers |
 | --- | --- | --- | --- | --- |
 | `/healthz` | `GET`, `HEAD` | `METRICS_LISTEN_ADDR`, unset by default | none | `200 {"status":"ok"}`, or `503 {"status":"unhealthy","reasons":[...]}` |
-| `/readyz` | `GET`, `HEAD` | the same port | none | `200` with no body once the container has started, whether or not GitHub answers, or `503` with no body from the start of a shutdown |
+| `/readyz` | `GET`, `HEAD` | the same port | none | `200 {"status":"ok"}` once the container has started, whether or not GitHub answers, or `503 {"status":"unhealthy","reasons":[...]}` from the start of a shutdown |
 | `/metrics` | `GET` | the same port | none, so keep the port on your network | Prometheus text format |
 
 **What healthy means.** The last completed run succeeded, or failed in a way that is still tolerated, and the container is not shutting down. With the built-in schedule, the container is also unhealthy from start until a due startup run succeeds. It is unhealthy too when no run has finished for twice `RUN_INTERVAL` plus `RUN_TIMEOUT`, 13 hours at the defaults. In GitHub App mode each run starts with a token request of up to 2 minutes, so that time is 2 minutes longer. A run waiting out a GitHub App token rate limit keeps a healthy verdict fresh, so the wait does not count as a stopped schedule, and an unhealthy verdict stays unhealthy. `/healthz` names which of these failed in `reasons`. GitHub being unreachable makes the container unhealthy only once the failures it causes have lasted 2 hours. [How it works](how-it-works.md#health) explains how the container decides.
