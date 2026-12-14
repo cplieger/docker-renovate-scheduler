@@ -26,19 +26,10 @@ func renovateInvocation(repos []string) (name string, args []string) {
 
 var defaultCommandRunner scheduler.CommandRunner = func() scheduler.CommandRunner {
 	base := scheduler.NewCommandRunner(scheduler.DefaultGrace)
-	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, name string, args ...string) *scheduler.Command {
 		cmd := base(ctx, name, args...)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			// Signal the group so package-manager children stop with Renovate.
-			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
 		return cmd
 	}
 }()
@@ -71,7 +62,7 @@ func withChildOverrides(env []string) []string {
 	// into its spare capacity.
 	return slices.Concat(env, defaults, []string{
 		// Keeps the per-run dumb-init from detaching Renovate into a new
-		// session outside the Setpgid group the kill sweep addresses.
+		// session outside the process group the Command stops.
 		"DUMB_INIT_SETSID=0",
 	})
 }
@@ -93,7 +84,8 @@ const (
 
 // runResult is one Renovate run: its outcome, Renovate's exit code (-1 when
 // the process did not start or a signal ended it), and for a repository error
-// the error and duration the executor's failure line carries.
+// the error and duration the executor's failure line carries. A contained
+// run's err is Wait's, which matches scheduler.ErrGroupSurvived.
 type runResult struct {
 	err      error
 	outcome  runOutcome
@@ -116,34 +108,36 @@ func runRenovateOnce(ctx context.Context, timeout time.Duration, trig string, p 
 		logRunFailure(trig, time.Since(start).Milliseconds(), startErr)
 		return runResult{outcome: runStartFailed, exitCode: -1}
 	}
-	runErr := cmd.Wait()
-	exitCode := cmd.ProcessState.ExitCode()
+	waitErr := cmd.Wait()
+	exitCode := cmd.ExitCode()
 	durationMs := time.Since(start).Milliseconds()
-	// Read the deadline before the containment sweep consumes more time.
-	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	survived := !sweepRunProcessGroup(cmd)
+	// Checked first: a surviving group matches whatever ended Renovate.
+	survived := errors.Is(waitErr, scheduler.ErrGroupSurvived)
+	runErr := waitErr
+	if survived {
+		runErr = errors.Unwrap(waitErr)
+	}
 
-	failure := runFailed
+	outcome := runFailed
 	switch {
 	case runErr == nil:
-		if survived {
-			return runResult{outcome: runContained, exitCode: exitCode}
+		outcome = runComplete
+		if !survived {
+			slog.Info("renovate run complete", "trigger", trig, "duration_ms", durationMs)
 		}
-		slog.Info("renovate run complete", "trigger", trig, "duration_ms", durationMs)
-		return runResult{outcome: runComplete, exitCode: exitCode}
-	case timedOut:
-		failure = runTimedOut
+	case errors.Is(runErr, context.DeadlineExceeded):
+		outcome = runTimedOut
 		slog.Error("renovate run timed out",
 			"trigger", trig, "duration_ms", durationMs, "timeout", timeout)
 	default:
 		if logRunFailure(trig, durationMs, runErr) {
-			failure = runRepositoryError
+			outcome = runRepositoryError
 		}
 	}
 	if survived {
-		return runResult{outcome: runContained, exitCode: exitCode}
+		return runResult{err: waitErr, outcome: runContained, exitCode: exitCode}
 	}
-	return runResult{err: runErr, outcome: failure, exitCode: exitCode, duration: time.Since(start)}
+	return runResult{err: runErr, outcome: outcome, exitCode: exitCode, duration: time.Since(start)}
 }
 
 // abortExitCode is how node's SIGABRT reaches the daemon: the entrypoint chain
@@ -224,29 +218,4 @@ func repositoryErrorDiagnosis(runErr error) (runDiagnosis, bool) {
 			"Renovate goes on with the other repositories, so their updates still land. " +
 			"A run fails only once such errors have lasted 2h; see docs/monitoring.md, 'Repository errors'",
 	}, true
-}
-
-const runGroupPollInterval = 50 * time.Millisecond
-
-func runProcessGroupGone(cmd *exec.Cmd) bool {
-	return errors.Is(syscall.Kill(-cmd.Process.Pid, 0), syscall.ESRCH)
-}
-
-func sweepRunProcessGroup(cmd *exec.Cmd) bool {
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-
-	deadline := time.NewTimer(scheduler.DefaultGrace)
-	defer deadline.Stop()
-	poll := time.NewTicker(runGroupPollInterval)
-	defer poll.Stop()
-	for {
-		if runProcessGroupGone(cmd) {
-			return true
-		}
-		select {
-		case <-poll.C:
-		case <-deadline.C:
-			return runProcessGroupGone(cmd)
-		}
-	}
 }

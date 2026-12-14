@@ -346,7 +346,7 @@ func TestExecutor_PreflightTimeoutLeavesStampUntouched(t *testing.T) {
 }
 
 // TestExecutor_ContainmentRecordsFailure pins the halt path: a run whose
-// process group survived the kill sweep overwrites even a fresh success with
+// process group survived its stop overwrites even a fresh success with
 // a failed record, so the boot after the halt treats the schedule as due.
 func TestExecutor_ContainmentRecordsFailure(t *testing.T) {
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
@@ -354,7 +354,7 @@ func TestExecutor_ContainmentRecordsFailure(t *testing.T) {
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	seedStamp(t, d.stampPath, time.Now(), "ok") // a fresh success the halt must displace
 	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-		return runResult{outcome: runContained}
+		return runResult{err: scheduler.ErrGroupSurvived, outcome: runContained}
 	}
 
 	j := newJob("interval", nil, nil)

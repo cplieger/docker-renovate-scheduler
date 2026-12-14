@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -969,10 +968,10 @@ func TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy(t *testing.T) {
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
 	var once sync.Once
-	runner := func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
 		once.Do(func() { close(entered) })
 		<-proceed
-		return exec.CommandContext(ctx, "true")
+		return newTestCommand(ctx, "true")
 	}
 
 	sock := testSocketPath(t)
@@ -1013,11 +1012,11 @@ func TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy(t *testing.T) {
 }
 
 // TestExecutor_HaltsAdmissionAfterSurvivingGroup: once a run reports its
-// process group survived the kill sweep, the executor never starts a queued
-// run (the survivor may still write the base dir), fails that run and every
+// process group survived its stop, the executor never starts a queued run
+// (the survivor may still write the base dir), fails that run and every
 // queued waiter with the containment reason, leaves health unhealthy and
-// delivers the fatal error. The report is injected at the runOnce seam: a
-// SIGKILL-surviving group cannot be fabricated from real test children.
+// delivers the run's error as the fatal one. The report is injected at the
+// runOnce seam so the queued waiter is in place before the halt.
 func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 
@@ -1027,7 +1026,7 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 	d.status.Set(true) // a healthy pre-containment state the halt must clear
 	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
 		invocations++
-		return runResult{outcome: runContained} // the group survived the sweep
+		return runResult{err: scheduler.ErrGroupSurvived, outcome: runContained}
 	}
 
 	first := newJob("external", nil, nil)
@@ -1067,8 +1066,8 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 	}
 	select {
 	case err := <-d.fatal:
-		if !errors.Is(err, errContainmentLost) {
-			t.Errorf("fatal error = %v, want errContainmentLost", err)
+		if !errors.Is(err, scheduler.ErrGroupSurvived) {
+			t.Errorf("fatal error = %v, want it to match scheduler.ErrGroupSurvived", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("fatal containment error not delivered to runDaemon's channel")
@@ -1076,65 +1075,17 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 }
 
 // TestRunDaemon_LateContainmentLossAfterShutdownReturnsError: when shutdown
-// wins daemon.run's select while a run drains, and that run then reports its
-// process group survived the kill sweep, daemon.run still returns
-// errContainmentLost, so the container restart reaps the tree. It drives
-// daemon.run because the report can only be injected at the runOnce seam. In
-// external mode the marker boots healthy, so BeginDrain flipping it unhealthy
-// is a deterministic post-select signal. Not parallel: it uses the
-// package-global healthMarkerPath.
+// wins daemon.run's select while a run drains, and that run's process group
+// then survives its stop, daemon.run still returns an error matching
+// scheduler.ErrGroupSurvived, so the container restart reaps the tree. A
+// zombie in the run's group outlives the stop. In external mode the marker
+// boots healthy, so BeginDrain flipping it unhealthy is a deterministic
+// post-select signal. Not parallel: it uses the package-global
+// healthMarkerPath.
 func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
-
-	entered := make(chan struct{})
-	proceed := make(chan struct{})
-	var release sync.Once
-	runOnce := func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-		close(entered)
-		<-proceed
-		return runResult{outcome: runContained} // the sweep could not confirm group death, reported after shutdown began
-	}
-
-	sock := testSocketPath(t)
-	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
-	if err != nil {
-		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
-	}
-	st := health.NewStatus(health.WithMarker(healthMarkerPath))
-	d := &daemon{
-		queue:     trigger.NewQueue[runPayload](queueCapacity),
-		status:    st,
-		verifier:  newBaseDirVerifier(),
-		stamp:     scheduler.NewStamp(stampPath()),
-		completed: scheduler.NewStamp(completedStampPath()),
-		metrics:   testMetrics(),
-		newCmd:    recordingRunner("true", nil),
-		runOnce:   runOnce,
-		now:       time.Now,
-		stampPath: stampPath(),
-		timeout:   time.Minute,
-		fatal:     make(chan error, 1),
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	var runErr error
-	go func() {
-		defer close(done)
-		runErr = d.run(ctx, ln, sock, time.Hour, false, time.Time{})
-	}()
-	// A mid-test Fatal must not leak the daemon fixture: cancel, release the
-	// gated run, and wait for the daemon before later cleanups remove the
-	// shared marker and restore the global logger.
-	t.Cleanup(func() {
-		cancel()
-		release.Do(func() { close(proceed) })
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("daemon.run did not stop during test cleanup")
-		}
-	})
+	runner, leaderPid, release := heldLeaderRunner(t, 0)
+	d, sock := newContainmentDaemon(t, runner)
+	cancel, runErr := startContainmentDaemon(t, d, sock, release)
 
 	// External mode boots healthy; wait for the marker so the trigger below
 	// cannot race run's startup. No socket poll: the test bound the listener
@@ -1147,32 +1098,21 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 
 	clientDone := make(chan int, 1)
 	go func() { clientDone <- runClient(sock, nil) }()
-	select {
-	case <-entered: // the triggered run is executing
-	case <-done:
-		t.Fatalf("daemon.run returned before the triggered run began: %v", runErr)
-	case <-time.After(5 * time.Second):
-		t.Fatal("triggered run did not begin")
-	}
+	joinZombie(t, leaderPid()) // the triggered run is executing
 
 	cancel() // ordinary shutdown wins the select while the run drains
 	// BeginDrain flips the marker unhealthy (file removed) and runs only
 	// after the select resolved, so marker absence proves ctx.Done won (the
-	// fatal channel was still empty) and the survival report below exercises
-	// the post-drain fold-in, not the select's own fatal branch.
+	// fatal channel was still empty) and the survival below exercises the
+	// post-drain fold-in, not the select's own fatal branch.
 	waitFor(t, 5*time.Second, func() bool {
 		_, err := os.Stat(healthMarkerPath)
 		return errors.Is(err, fs.ErrNotExist)
 	}, "daemon.run did not begin shutdown after cancellation")
-	release.Do(func() { close(proceed) }) // the draining run now reports the surviving group
+	release() // the draining run now exits, and its group survives the stop
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon.run did not return after the drained run reported containment loss")
-	}
-	if !errors.Is(runErr, errContainmentLost) {
-		t.Errorf("daemon.run() = %v, want errContainmentLost (a late containment loss must still exit non-zero)", runErr)
+	if err := runErr(); !errors.Is(err, scheduler.ErrGroupSurvived) {
+		t.Errorf("daemon.run() = %v, want it to match scheduler.ErrGroupSurvived (a late containment loss must still exit non-zero)", err)
 	}
 	select {
 	case code := <-clientDone:
@@ -1185,71 +1125,94 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 }
 
 // TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError: a run whose
-// process group survives the kill sweep with no SIGTERM anywhere shuts the
-// daemon down through daemon.run's fatal branch and returns
-// errContainmentLost, so main exits non-zero and the container restart reaps
-// the tree. It drives daemon.run because a SIGKILL-surviving group can only be
-// injected at the runOnce seam. Not parallel: it uses the package-global
-// healthMarkerPath.
+// process group survives its stop with no SIGTERM anywhere shuts the daemon
+// down through daemon.run's fatal branch with an error matching
+// scheduler.ErrGroupSurvived, so main exits non-zero and the container
+// restart reaps the tree. A zombie in the run's group outlives the stop. Not
+// parallel: it uses the package-global healthMarkerPath.
 func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
+	runner, leaderPid, release := heldLeaderRunner(t, 0)
+	d, sock := newContainmentDaemon(t, runner)
+	_, runErr := startContainmentDaemon(t, d, sock, release)
+
+	// No socket poll: the test bound the listener itself before starting run,
+	// so the client's connection lands in the listen backlog and is served
+	// whenever Serve begins.
+	clientDone := make(chan int, 1)
+	go func() { clientDone <- runClient(sock, nil) }()
+	joinZombie(t, leaderPid())
+	release()
+
+	if err := runErr(); !errors.Is(err, scheduler.ErrGroupSurvived) {
+		t.Errorf("daemon.run() = %v, want it to match scheduler.ErrGroupSurvived (a mid-operation containment loss must exit non-zero without an external stop)", err)
+	}
+	select {
+	case code := <-clientDone:
+		if code != 1 {
+			t.Errorf("runClient() = %d, want 1 (the containment-lost run's trigger must report failure)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("triggered run's client did not exit")
+	}
+}
+
+// newContainmentDaemon builds an external-mode daemon whose runs use runner
+// and whose marker is the package-global healthMarkerPath, with its own
+// listener on the returned socket path.
+func newContainmentDaemon(t *testing.T, runner scheduler.CommandRunner) (*daemon, string) {
+	t.Helper()
 	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
-
-	runOnce := func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-		return runResult{outcome: runContained} // the group survived the sweep mid-operation
-	}
-
-	sock := testSocketPath(t)
-	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
-	if err != nil {
-		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
-	}
-	st := health.NewStatus(health.WithMarker(healthMarkerPath))
 	d := &daemon{
 		queue:     trigger.NewQueue[runPayload](queueCapacity),
-		status:    st,
+		status:    health.NewStatus(health.WithMarker(healthMarkerPath)),
 		verifier:  newBaseDirVerifier(),
 		stamp:     scheduler.NewStamp(stampPath()),
 		completed: scheduler.NewStamp(completedStampPath()),
 		metrics:   testMetrics(),
-		newCmd:    recordingRunner("true", nil),
-		runOnce:   runOnce,
+		newCmd:    runner,
+		runOnce:   runRenovateOnce,
 		now:       time.Now,
 		stampPath: stampPath(),
 		timeout:   time.Minute,
 		fatal:     make(chan error, 1),
 	}
+	return d, testSocketPath(t)
+}
+
+// startContainmentDaemon runs d.run on a listener at sock and returns its
+// stop and a func that waits for its error. A mid-test Fatal must not leak the
+// daemon: cleanup stops it, releases the held run and waits, before later
+// cleanups remove the shared marker and restore the global logger.
+func startContainmentDaemon(t *testing.T, d *daemon, sock string, release func()) (cancel context.CancelFunc, runErr func() error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	var runErr error
-	go func() {
-		defer close(done)
-		runErr = d.run(ctx, ln, sock, time.Hour, false, time.Time{})
-	}()
+	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
+	if err != nil {
+		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
+	// Two graces stop a surviving group, so the run reports it within 10s of its exit.
+	const stopBound = 30 * time.Second
+	var result error
+	var once sync.Once
+	runErr = func() error {
+		once.Do(func() {
+			select {
+			case result = <-done:
+			case <-time.After(stopBound):
+				t.Error("daemon.run did not return after the containment loss")
+			}
+		})
+		return result
+	}
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("daemon.run did not stop during test cleanup")
-		}
+		release()
+		runErr()
 	})
-
-	// No socket poll: the test bound the listener itself before starting run,
-	// so the client's connection lands in the listen backlog and is served
-	// whenever Serve begins.
-	if code := runClient(sock, nil); code != 1 {
-		t.Errorf("runClient() = %d, want 1 (the containment-lost run's trigger must report failure)", code)
-	}
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon.run did not shut itself down after the containment loss")
-	}
-	if !errors.Is(runErr, errContainmentLost) {
-		t.Errorf("daemon.run() = %v, want errContainmentLost (a mid-operation containment loss must exit non-zero without an external stop)", runErr)
-	}
+	return cancel, runErr
 }
 
 // TestStartTicker_ReportsTheNextRun pins next_run_timestamp_seconds, which the

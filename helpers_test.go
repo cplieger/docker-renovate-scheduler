@@ -5,7 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,12 +80,79 @@ func testSocketPath(t *testing.T) string {
 	return path
 }
 
+// newTestCommand builds a fake run's Command as production does, with no
+// output wiring.
+var newTestCommand = scheduler.NewCommandRunner(scheduler.DefaultGrace)
+
+// heldLeaderRunner returns a CommandRunner whose child publishes its pid, which
+// is its process group id, then waits for release and exits with code.
+// leaderPid waits for the pid; release lets the child exit.
+func heldLeaderRunner(t *testing.T, code int) (runner scheduler.CommandRunner, leaderPid func() int, release func()) {
+	t.Helper()
+	dir := t.TempDir()
+	pidPath, releasePath := filepath.Join(dir, "leader.pid"), filepath.Join(dir, "release")
+	runner = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
+		return newTestCommand(ctx, "sh", "-c",
+			`echo $$ > "$1.tmp"; mv "$1.tmp" "$1"; until [ -e "$2" ]; do sleep 0.05; done; exit "$3"`,
+			"sh", pidPath, releasePath, strconv.Itoa(code))
+	}
+	leaderPid = func() int {
+		t.Helper()
+		var raw []byte
+		waitFor(t, 5*time.Second, func() bool {
+			var err error
+			raw, err = os.ReadFile(pidPath)
+			return err == nil
+		}, "the run leader never published its pid")
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatalf("bad leader PID file content %q: %v", raw, err)
+		}
+		return pid
+	}
+	release = func() {
+		t.Helper()
+		if err := os.WriteFile(releasePath, nil, 0o600); err != nil {
+			t.Fatalf("release the run leader: %v", err)
+		}
+	}
+	return runner, leaderPid, release
+}
+
+// joinZombie adds a SIGKILLed, unreaped child of the test binary to pgid's
+// process group. A zombie stays a group member whatever signal the group gets,
+// so the group outlives its stop until reap; cleanup reaps it too. The test
+// owns the reap, so no assertion depends on an init reaping orphans.
+func joinZombie(t *testing.T, pgid int) (reap func()) {
+	t.Helper()
+	holder := exec.Command("sleep", "300")
+	holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+	if err := holder.Start(); err != nil {
+		t.Fatalf("start group holder: %v", err)
+	}
+	var once sync.Once
+	reap = func() { once.Do(func() { _ = holder.Wait() }) }
+	t.Cleanup(func() {
+		_ = holder.Process.Kill()
+		reap()
+	})
+	// A holder outside the group would leave it empty at the leader's exit,
+	// and every containment assertion would then pass for the wrong reason.
+	if got, err := syscall.Getpgid(holder.Process.Pid); err != nil || got != pgid {
+		t.Fatalf("group holder pgid = (%d, %v), want (%d, nil)", got, err, pgid)
+	}
+	if err := holder.Process.Kill(); err != nil {
+		t.Fatalf("kill group holder: %v", err)
+	}
+	return reap
+}
+
 // shellAssertRunner returns a CommandRunner whose child is a shell running
 // script — exit 0 iff the assertion holds — used to verify the child's real
 // environment.
 func shellAssertRunner(script string) scheduler.CommandRunner {
-	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "sh", "-c", script)
+	return func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
+		return newTestCommand(ctx, "sh", "-c", script)
 	}
 }
 
@@ -95,8 +165,8 @@ func gatedRunner(t *testing.T) (runner scheduler.CommandRunner, awaitEntered, re
 	dir := t.TempDir()
 	enteredPath := filepath.Join(dir, "entered")
 	proceedPath := filepath.Join(dir, "proceed")
-	runner = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "sh", "-c",
+	runner = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
+		return newTestCommand(ctx, "sh", "-c",
 			`: > "$1"; until [ -e "$2" ]; do sleep 0.05; done`, "sh", enteredPath, proceedPath)
 	}
 	awaitEntered = func() {

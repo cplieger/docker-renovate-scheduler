@@ -71,9 +71,10 @@ USER 12021
 # is the mount path published in README.md.
 WORKDIR /usr/src/app
 
-# No ENTRYPOINT: the base's chain ends `exec dumb-init -- CMD`; runner.go's
-# process-group handling is written against that hop, and it routes each
-# Renovate child back through the same entrypoint.
+# No ENTRYPOINT: the base's chain ends `exec dumb-init -- CMD`. runner.go
+# routes each Renovate run back through the same entrypoint, and its
+# DUMB_INIT_SETSID=0 keeps the run inside the process group the command
+# runner stops.
 
 # HEALTHCHECK bypasses the entrypoint, so it needs the absolute path.
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10m \
