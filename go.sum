@@ -2,8 +2,8 @@ github.com/VictoriaMetrics/metrics v1.45.0 h1:Tv8dZRAjkO90rBTxYrWOHUWFBHsAKdKcZY
 github.com/VictoriaMetrics/metrics v1.45.0/go.mod h1:xDM82ULLYCYdFRgQ2JBxi8Uf1+8En1So9YUwlGTOqTc=
 github.com/VictoriaMetrics/metricsql v0.87.6 h1:ntNG1DIPuodX4K/PA/fHHOW3ZyfIQBi/vjTldKxjpW8=
 github.com/VictoriaMetrics/metricsql v0.87.6/go.mod h1:d4EisFO6ONP/HIGDYTAtwrejJBBeKGQYiRl095bS4QQ=
-github.com/cplieger/forgeapi/v3 v3.0.0-dev.72 h1:OneiNDBQUFqWsAuo2ikuq7GRP2Cw0fjzB0uavS2Ra8o=
-github.com/cplieger/forgeapi/v3 v3.0.0-dev.72/go.mod h1:DWj5gb5kYnAKjOU0ddXhyiW7rbzqeGzHKNqeSn0kA/8=
+github.com/cplieger/forgeapi/v3 v3.0.0-dev.73 h1:rhtYUUsXu54oQfIk9f4BK9hb5Q+nAhIQpeYazAMWmfQ=
+github.com/cplieger/forgeapi/v3 v3.0.0-dev.73/go.mod h1:vtJBmbk8SJIOWpw1M9wQTkk3Ov7ozUb334ZCbWkORDE=
 github.com/cplieger/go/apptest v1.0.0-dev.14 h1:cAlrUTWuOR4KiTaSaJuKRf6fB3F+sYKIgRR4u+Ntp+E=
 github.com/cplieger/go/apptest v1.0.0-dev.14/go.mod h1:TwU6lVR3b/sks8bhT+I6nUVFu9cd349sO4WHUf4unOg=
 github.com/cplieger/go/envx/v3 v3.0.0-dev.13 h1:3sbP9b7HCA1Ftgo2B6z2weA2s3+LzOBoRhdi3GslF6U=
