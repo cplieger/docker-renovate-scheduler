@@ -14,11 +14,11 @@ require (
 )
 
 require (
-	github.com/cplieger/go/httpcache v1.1.1 // indirect
+	github.com/cplieger/go/httpcache v1.1.2 // indirect
 	github.com/cplieger/go/httpclient v1.2.1 // indirect
 	github.com/cplieger/go/jsonx v1.1.1 // indirect
 	github.com/cplieger/go/pathinside v1.1.1 // indirect
-	github.com/cplieger/go/ssrf v1.1.1 // indirect
+	github.com/cplieger/go/ssrf v1.1.2 // indirect
 	github.com/cplieger/go/textsafe v1.1.1 // indirect
 	github.com/cplieger/go/urlform v1.2.1 // indirect
 )
