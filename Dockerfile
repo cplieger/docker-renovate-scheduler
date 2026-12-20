@@ -17,7 +17,7 @@ COPY scripts/collect-licenses.sh scripts/
 RUN --mount=type=cache,target=/go/pkg/mod \
     sh scripts/collect-licenses.sh --name docker-renovate-scheduler .
 
-FROM renovate/renovate:45.44.1@sha256:75dadb9fd4a388264fc01fc47182f9a981de03e223cc9e3fe2dfd014942de2c6
+FROM renovate/renovate:45.44.2@sha256:1a93b7e83c759a5941064b98ed813a3776e9537166a372a72ec1e2866e533243
 
 USER root
 
