@@ -192,9 +192,10 @@ func TestLoadAppConfig_PrivateAddressesStayRefusedWithOrWithoutAProxy(t *testing
 	}
 }
 
-// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue takes one value
-// per httpclient.ProxyFunc ProxyReason; envx.Proxy answers each with the
-// variable's name and its own fixed reason, never the parser's.
+// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue takes, for each
+// httpclient.ProxyReason, a value the parser refuses for that reason; envx.Proxy
+// answers each with the variable's name and its own fixed reason, never the
+// parser's.
 func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T) {
 	const login = "renovate:" + proxyPassword + "@"
 	tests := []struct {
@@ -208,13 +209,29 @@ func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T)
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:99999", reason: httpclient.ProxyBadPort},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:0", reason: httpclient.ProxyBadPort},
 		{key: "HTTPS_PROXY", value: "http://" + login + ":3128", reason: httpclient.ProxyNoHost},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy..example:3128", reason: httpclient.ProxyBadHost},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128/path", reason: httpclient.ProxyHasPath},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128?", reason: httpclient.ProxyHasQuery},
 		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128#frag", reason: httpclient.ProxyHasFragment},
+		{key: "HTTPS_PROXY", value: "socks5://:" + proxyPassword + "@proxy.example:1080", reason: httpclient.ProxyBadUserinfo},
 		{key: "http_proxy", value: login + "proxy.example:3128", reason: httpclient.ProxyNoScheme},
+	}
+	covered := map[httpclient.ProxyReason]bool{}
+	for _, tt := range tests {
+		covered[tt.reason] = true
+	}
+	// The reasons are numbered from one; String names each one the parser has.
+	for r := httpclient.ProxyReason(1); !strings.HasPrefix(r.String(), "ProxyReason("); r++ {
+		if !covered[r] {
+			t.Errorf("no value is refused for %s", r)
+		}
 	}
 	for _, tt := range tests {
 		t.Run(tt.key+" "+tt.reason.String(), func(t *testing.T) {
+			var perr *httpclient.ProxyError
+			if _, err := httpclient.ProxyFunc("", tt.value, ""); !errors.As(err, &perr) || perr.Reason != tt.reason {
+				t.Fatalf("httpclient.ProxyFunc refuses %s with %v, want the reason %s", tt.key, err, tt.reason)
+			}
 			setProxyEnv(t, map[string]string{tt.key: tt.value})
 
 			app, err := loadAppConfig(t.Context())
