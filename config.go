@@ -36,7 +36,7 @@ const (
 )
 
 func setupLogger() {
-	raw := envx.String("LOG_LEVEL")
+	raw := envx.String(envx.K("LOG_LEVEL"))
 	level, recognized := slogx.ParseLevel(raw, slog.LevelInfo)
 	slogx.Setup(slogx.Options{Level: level})
 	if !recognized {
@@ -47,13 +47,13 @@ func setupLogger() {
 // metricsListenAddr is METRICS_LISTEN_ADDR read as httpserver.ListenAddr reads it;
 // empty opens no listener.
 func metricsListenAddr() string {
-	return httpserver.ListenAddr(envx.String("METRICS_LISTEN_ADDR"), "")
+	return httpserver.ListenAddr(envx.String(envx.K("METRICS_LISTEN_ADDR")), "")
 }
 
 // allowedHosts gives one blank entry for an unset ALLOWED_HOSTS, which ListenOps
 // skips, so only the container's own requests pass.
 func allowedHosts() []string {
-	return httpserver.SplitHostSetting(envx.String("ALLOWED_HOSTS"))
+	return httpserver.SplitHostSetting(envx.String(envx.K("ALLOWED_HOSTS")))
 }
 
 func completedStampPath() string {
@@ -61,7 +61,7 @@ func completedStampPath() string {
 }
 
 func baseDir() string {
-	return cmp.Or(envx.String("RENOVATE_BASE_DIR"), defaultBaseDir)
+	return cmp.Or(envx.String(envx.K("RENOVATE_BASE_DIR")), defaultBaseDir)
 }
 
 // stampPath derives from the daemon's boot-time base dir only; a per-run
@@ -95,7 +95,7 @@ func loadInterval() (interval time.Duration, scheduleEnabled bool) {
 }
 
 func loadRunTimeout() time.Duration {
-	d, ok, err := envx.DurationStrict("RUN_TIMEOUT")
+	d, ok, err := envx.DurationStrict(envx.K("RUN_TIMEOUT"))
 	switch {
 	case err != nil:
 		// The warning names the setting and the default it applied, never the

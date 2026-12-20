@@ -63,9 +63,9 @@ type appConfig struct {
 // size the lease without reading the key: a set but invalid configuration
 // stops the daemon before it writes a health file.
 func appConfigured() bool {
-	return strings.TrimSpace(envx.String(envAppID)) != "" ||
-		strings.TrimSpace(envx.String(envAppInstallationID)) != "" ||
-		envx.String(envAppKeyFile) != ""
+	return strings.TrimSpace(envx.String(envx.K(envAppID))) != "" ||
+		strings.TrimSpace(envx.String(envx.K(envAppInstallationID))) != "" ||
+		envx.String(envx.K(envAppKeyFile)) != ""
 }
 
 // loadAppConfig reads the App settings. Absent settings return (nil, nil);
@@ -73,18 +73,18 @@ func appConfigured() bool {
 // No error quotes a setting's value: a miswired container can hold a token or
 // the key itself in any of them.
 func loadAppConfig(ctx context.Context) (*appConfig, error) {
-	if envx.String(envAppKeyInline) != "" {
+	if envx.String(envx.K(envAppKeyInline)) != "" {
 		return nil, fmt.Errorf("%s is not read: put the private key in a file and set %s to its path", envAppKeyInline, envAppKeyFile)
 	}
-	appID, idSet, err := envx.IntStrict(envAppID)
+	appID, idSet, err := envx.IntStrict(envx.K(envAppID))
 	if err != nil {
 		return nil, notPositiveInt(envAppID)
 	}
-	instID, instSet, err := envx.IntStrict(envAppInstallationID)
+	instID, instSet, err := envx.IntStrict(envx.K(envAppInstallationID))
 	if err != nil {
 		return nil, notPositiveInt(envAppInstallationID)
 	}
-	keyPath := envx.String(envAppKeyFile)
+	keyPath := envx.String(envx.K(envAppKeyFile))
 	if !appConfigured() {
 		return nil, nil
 	}
@@ -102,7 +102,7 @@ func loadAppConfig(ctx context.Context) (*appConfig, error) {
 	}
 	// envAppKeyFile is envAppKeyInline's _FILE companion, which SecretFilePath
 	// resolves: a blank, unclean or ".." path is refused, naming the setting.
-	path, _, err := envx.SecretFilePath(envAppKeyInline)
+	path, _, err := envx.SecretFilePath(envx.K(envAppKeyInline))
 	if err != nil {
 		return nil, err
 	}
