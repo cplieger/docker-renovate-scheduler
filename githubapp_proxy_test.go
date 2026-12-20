@@ -192,9 +192,9 @@ func TestLoadAppConfig_PrivateAddressesStayRefusedWithOrWithoutAProxy(t *testing
 	}
 }
 
-// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue derives each
-// reason from httpclient.ProxyFunc's ProxyReason contract, which envx.Proxy
-// copies into a refusal naming the variable alone.
+// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue takes one value
+// per httpclient.ProxyFunc ProxyReason; envx.Proxy answers each with the
+// variable's name and its own fixed reason, never the parser's.
 func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T) {
 	const login = "renovate:" + proxyPassword + "@"
 	tests := []struct {
@@ -222,8 +222,8 @@ func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T)
 			if err == nil {
 				t.Fatalf("loadAppConfig() = %+v, nil, want a refusal of %s", app, tt.key)
 			}
-			if msg := err.Error(); !strings.Contains(msg, tt.key) || !strings.Contains(msg, tt.reason.String()) {
-				t.Errorf("loadAppConfig() error = %q, want one naming %s and %s", msg, tt.key, tt.reason)
+			if want := "environment variable " + tt.key + ": not a valid proxy setting"; err.Error() != want {
+				t.Errorf("loadAppConfig() error = %q, want %q", err, want)
 			}
 			if strings.Contains(err.Error(), proxyPassword) || strings.Contains(err.Error(), "proxy.example") {
 				t.Errorf("loadAppConfig() error = %q, which quotes the value", err)
