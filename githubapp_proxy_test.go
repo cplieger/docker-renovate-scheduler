@@ -18,6 +18,7 @@ import (
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/httpclient/v2"
+	"github.com/cplieger/go/proxyrule"
 	"github.com/cplieger/go/slogx/capture"
 )
 
@@ -192,36 +193,35 @@ func TestLoadAppConfig_PrivateAddressesStayRefusedWithOrWithoutAProxy(t *testing
 	}
 }
 
-// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue takes, for each
-// httpclient.ProxyReason, a value the parser refuses for that reason; envx.Proxy
-// answers each with the variable's name and its own fixed reason, never the
-// parser's.
+// TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue checks each
+// value's proxyrule.Reason at the parser first, because envx.Proxy answers
+// every refusal with one fixed text that names only the variable.
 func TestLoadAppConfig_ARefusedProxyNamesItsVariableAndNotItsValue(t *testing.T) {
 	const login = "renovate:" + proxyPassword + "@"
 	tests := []struct {
 		key, value string
-		reason     httpclient.ProxyReason
+		reason     proxyrule.Reason
 	}{
-		{key: "HTTPS_PROXY", value: login + "proxy.example:3128", reason: httpclient.ProxyNoScheme},
-		{key: "https_proxy", value: "ftp://" + login + "proxy.example:21", reason: httpclient.ProxyUnsupportedScheme},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:port", reason: httpclient.ProxyUnparsable},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy%zz.example:3128", reason: httpclient.ProxyUnparsable},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:99999", reason: httpclient.ProxyBadPort},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:0", reason: httpclient.ProxyBadPort},
-		{key: "HTTPS_PROXY", value: "http://" + login + ":3128", reason: httpclient.ProxyNoHost},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy..example:3128", reason: httpclient.ProxyBadHost},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128/path", reason: httpclient.ProxyHasPath},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128?", reason: httpclient.ProxyHasQuery},
-		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128#frag", reason: httpclient.ProxyHasFragment},
-		{key: "HTTPS_PROXY", value: "socks5://:" + proxyPassword + "@proxy.example:1080", reason: httpclient.ProxyBadUserinfo},
-		{key: "http_proxy", value: login + "proxy.example:3128", reason: httpclient.ProxyNoScheme},
+		{key: "HTTPS_PROXY", value: login + "proxy.example:3128", reason: proxyrule.NoScheme},
+		{key: "https_proxy", value: "ftp://" + login + "proxy.example:21", reason: proxyrule.UnsupportedScheme},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:port", reason: proxyrule.Unparsable},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy%zz.example:3128", reason: proxyrule.Unparsable},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:99999", reason: proxyrule.BadPort},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:0", reason: proxyrule.BadPort},
+		{key: "HTTPS_PROXY", value: "http://" + login + ":3128", reason: proxyrule.NoHost},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy..example:3128", reason: proxyrule.BadHost},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128/path", reason: proxyrule.HasPath},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128?", reason: proxyrule.HasQuery},
+		{key: "HTTPS_PROXY", value: "http://" + login + "proxy.example:3128#frag", reason: proxyrule.HasFragment},
+		{key: "HTTPS_PROXY", value: "socks5://:" + proxyPassword + "@proxy.example:1080", reason: proxyrule.BadUserinfo},
+		{key: "http_proxy", value: login + "proxy.example:3128", reason: proxyrule.NoScheme},
 	}
-	covered := map[httpclient.ProxyReason]bool{}
+	covered := map[proxyrule.Reason]bool{}
 	for _, tt := range tests {
 		covered[tt.reason] = true
 	}
 	// The reasons are numbered from one; String names each one the parser has.
-	for r := httpclient.ProxyReason(1); !strings.HasPrefix(r.String(), "ProxyReason("); r++ {
+	for r := proxyrule.Reason(1); !strings.HasPrefix(r.String(), "Reason("); r++ {
 		if !covered[r] {
 			t.Errorf("no value is refused for %s", r)
 		}
