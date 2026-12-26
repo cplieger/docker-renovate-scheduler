@@ -3,7 +3,7 @@ module github.com/cplieger/docker-renovate-scheduler
 go 1.27.5
 
 require (
-	github.com/cplieger/forgeapi/v3 v3.0.0-dev.102
+	github.com/cplieger/forgeapi/v3 v3.0.0-dev.110
 	github.com/cplieger/go/apptest v1.0.0-dev.24
 	github.com/cplieger/go/envx/v3 v3.0.0-dev.22
 	github.com/cplieger/go/filesafe v1.3.0-dev.18
