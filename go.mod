@@ -28,7 +28,7 @@ require (
 	github.com/cplieger/go/sealed/v2 v2.0.0-dev.17 // indirect
 	github.com/cplieger/go/ssrf/v2 v2.0.0-dev.19 // indirect
 	github.com/cplieger/go/textsafe v1.2.0-dev.3 // indirect
-	github.com/cplieger/go/urlform v1.3.0-dev.2 // indirect
+	github.com/cplieger/go/urlform v1.3.0-dev.3 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
