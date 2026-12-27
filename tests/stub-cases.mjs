@@ -231,6 +231,19 @@ exec git "$@"
   check(status(await get('/api/v1/repos/smoke/b/../a', what)) === 200, what, 'not 200');
   what = "a case variant of a git route is handed to the backend by the repository's own name";
   check(status(await get('/Smoke/A.git/info/refs?service=git-upload-pack', what)) === 200, what, 'not 200');
+  what = 'the listing file chooses what a search answers';
+  const listed = {};
+  for (const which of ['later', 'empty', 'full']) {
+    writeFileSync(join(f.forge, 'listing'), `${which}\n`);
+    const answer = bodyOf(await get('/api/v1/repos/search', `${what} (${which})`));
+    listed[which] = JSON.parse(answer).data.map((r) => r.name).join(' ');
+  }
+  rmSync(join(f.forge, 'listing'));
+  check(
+    listed.later === 'a b--aliases f n o' && listed.empty === '' && listed.full === listed.later,
+    what,
+    JSON.stringify(listed),
+  );
   what = 'a file whose name has an encoded space is served from the repository';
   let got = await get('/api/v1/repos/smoke/a/contents/a%20b.json', what);
   let file = null;

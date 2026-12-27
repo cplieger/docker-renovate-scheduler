@@ -3,7 +3,8 @@
 // image's own `git http-backend`. Every request must carry the token, as a real
 // instance requires for a private repository, so a git client that drops the
 // credentials on a follow-up request fails here the way it fails against a real forge.
-// `listing` in the state folder holds `full` or `empty`. SIGTERM seals the forge. The
+// `listing` in the state folder holds `full`, `later` (v is gone already) or `empty`.
+// SIGTERM seals the forge. The
 // optional headers timeout, in ms, replaces Node's 60 s (tests/stub-cases.mjs uses it).
 // Usage: node forge-stub.mjs <port> <token> <git-project-root> <state-dir> [<headers timeout>]
 import { execFileSync, spawn } from 'node:child_process';
@@ -315,9 +316,12 @@ function answer(req, res, url, body) {
     return;
   }
   if (kind === 'search') {
-    const data =
-      listing() === 'empty' ? [] : [...repos.values()].filter((r) => !gone.has(r.full_name));
-    // v is in the first listing only.
+    const which = listing();
+    if (which === 'later') {
+      gone.add('smoke/v');
+    }
+    const data = which === 'empty' ? [] : [...repos.values()].filter((r) => !gone.has(r.full_name));
+    // v is in the first full listing only.
     gone.add('smoke/v');
     send(200, { ok: true, data }, { 'X-Total-Count': String(data.length) });
     return;
