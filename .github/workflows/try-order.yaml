@@ -1,0 +1,35 @@
+name: Try
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cplieger/ci
+          ref: 1231d115
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Ask GitHub with the workflow's own token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: pull_request
+          BASE_REF: dev
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          jq '{auto_merge: .pull_request.auto_merge, action, sender: .sender.type}' "$GITHUB_EVENT_PATH"
+          while IFS=$'\t' read -r NUMBER HEAD_REF HEAD_SHA; do
+            export NUMBER HEAD_REF HEAD_SHA
+            echo "== #$NUMBER $HEAD_REF"
+            rc=0; python3 scripts/merge_order.py || rc=$?
+            echo "exit $rc"
+            gh api graphql -F n="$NUMBER" -f query='query($n:Int!){repository(owner:"cplieger",name:"docker-renovate-scheduler"){pullRequest(number:$n){autoMergeRequest{enabledAt enabledBy{login __typename}}}}}'
+            gh api "repos/$REPOSITORY/activity?ref=refs%2Fheads%2F$(jq -rn --arg r "$HEAD_REF" '$r|@uri')&per_page=2" -q '.[]|[.timestamp,.actor.type,.after]|@tsv'
+          done < <(gh api "repos/$REPOSITORY/pulls?state=open&base=dev&per_page=10" -q '.[]|[.number,.head.ref,.head.sha]|@tsv')
