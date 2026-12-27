@@ -30,19 +30,23 @@ Every series starts with `renovate_scheduler_`. `scope` is `full` for a run over
 | `trigger_rejected_total` | counter | `reason` | Run requests refused, `full` for a full queue and `closing` during shutdown |
 | `condition` | gauge | `code`, `id` | 1 while something stands open that a run could use beyond its own repository. `data_reach_wide` names a file or folder others can reach: `app_key:file`, `data_dir:folder` for `/data`, `state_root:folder` for `/data/drs`. `github_token_in_run` names a variable in `RUN_KEEP_ENV` that holds a GitHub token, such as `env:gh_token`. Each also writes one warning at the start |
 | `info` | gauge | `mode`, `auth` | Always 1, with labels that name the scheduling mode (`built-in` or `external`) and the GitHub auth (`token` or `app`) |
-| `run_deadline_timestamp_seconds` | gauge | | Unix time by which the next complete full run is due: the last one on record on `/data`, or the start when there is none, plus twice `RUN_INTERVAL`, one `RUN_TIMEOUT` and, in GitHub App mode, 2 minutes for the token request. Only a complete full run moves it, so failed, tolerated and scoped runs leave it where it was. 0 with `RUN_INTERVAL=off` |
+| `run_deadline_timestamp_seconds` | gauge | | Unix time by which the next complete full run is due: the last one on record on `/data`, or the start when there is none, plus twice `RUN_INTERVAL` and one `RUN_TIMEOUT`. Only a complete full run moves it, so failed, tolerated and scoped runs leave it where it was. 0 with `RUN_INTERVAL=off` |
 | `next_run_timestamp_seconds` | gauge | | Unix time the built-in schedule next starts a full run, one `RUN_INTERVAL` after the last scheduled run, and the start itself while a startup run is due. A triggered run does not move it. 0 while `RUN_INTERVAL` is off |
 | `build_info` | gauge | `version` | Always 1. `version` is the release the image was built from |
 
-`result` is one of `complete`, `failed`, `aborted`, `timed_out`, `start_failed`, `repository_error`, `token_unavailable`, `token_failed`, `preflight_failed` and `contained`. The page also carries the Go runtime and process families (`go_*`, `process_*`) under the names Go's official Prometheus client uses, so stock Go dashboards work.
+`result` is one of `complete`, `failed`, `aborted`, `timed_out`, `start_failed`, `repository_error`, `token_unavailable`, `token_failed`, `preflight_failed`, `contained`, `discovery_failed` and `discovery_empty`. The page also carries the Go runtime and process families (`go_*`, `process_*`) under the names Go's official Prometheus client uses, so stock Go dashboards work.
 
 ## Logs
 
-The scheduler writes its own lines as logfmt with UTC times, whatever the container's `TZ`, and Renovate's output follows on the same log. Set `LOG_FORMAT=json` for Renovate to write JSON. Every run, scheduled or started with `docker exec`, runs inside the scheduler, so both reach the container log in both scheduling modes.
+The scheduler writes every line as logfmt with UTC times, whatever the container's `TZ`. Each line Renovate prints becomes one `renovate output` record with the text in `line`, so nothing a repository prints can pass for a line of the scheduler. A text over 64 KiB is cut into several records, numbered in `part`. Secrets are replaced with `[redacted]`, as [Security](hardening.md#what-the-log-hides) explains.
+
+With `LOG_FORMAT=json`, which a run gets when `RUN_KEEP_ENV` lists it, `line` holds Renovate's JSON. In Loki, `{container="renovate"} |= "renovate output" | logfmt line | line_format "{{.line}}" | json` reads its fields.
+
+The records of Renovate's output have the lowest level the scheduler writes, so `LOG_LEVEL` drops none of them. Every run, scheduled or started with `docker exec`, runs inside the scheduler, so all of it reaches the container log in both scheduling modes.
 
 ### The records the log rules read
 
-The log alert rules read two records and no other line. They need `LOG_LEVEL` at `info` or `debug`, and Renovate reads the same setting, so quieting Renovate with `warn` also silences the rules. The metric rules work at any level.
+The log alert rules read two records and no other line. They need `LOG_LEVEL` at `info` or `debug`. The metric rules work at any level.
 
 Each completed run writes one `run finished` record at INFO. A run cancelled by shutdown, or refused after a halt, did not complete and writes none.
 
@@ -53,10 +57,11 @@ Each completed run writes one `run finished` record at INFO. A run cancelled by 
 | `result` | How the run ended, one of the `result` values above |
 | `ok` | 1 or 0, as the `run` command reports it, so a tolerated failure is 1 |
 | `tolerated` | 1 when the run failed in a way an outage causes and the failure is still tolerated, else 0 |
-| `exit_code` | Renovate's exit code, or -1 when Renovate did not run or a signal ended it |
+| `exit_code` | Renovate's exit code in the repository that ended worst, or -1 when Renovate did not run or a signal ended it |
+| `repositories`, `complete` | How many repositories the run went through, and how many of them ended complete |
 | `duration_ms` | How long the run took, including any wait for a rate-limited GitHub App token |
 
-When the scheduler stops with an error, it writes one `daemon stopped` record at ERROR and exits. Its `error` field names the cause, such as invalid GitHub App settings, an unwritable base directory, an address `METRICS_LISTEN_ADDR` cannot use, or a process that survived a run. A normal shutdown writes none.
+When the scheduler stops with an error, it writes one `daemon stopped` record at ERROR and exits. Its `error` field names the cause, such as invalid GitHub App settings, a key file every run could read, a data folder the scheduler cannot use, an address `METRICS_LISTEN_ADDR` cannot use, or a process that survived a run. A normal shutdown writes none.
 
 ### Other lines
 
@@ -64,32 +69,52 @@ These lines are for reading a run by hand. No alert rule reads them.
 
 | Message | Level | Fields worth reading |
 | --- | --- | --- |
-| `container started` | INFO | `mode`, `interval`, `timeout`, `base_dir`, `startup_run` |
+| `container started` | INFO | `mode`, `interval`, `timeout`, `state_dir`, `socket`, `startup_run` |
+| `github app key refused` | ERROR | `path`, `hint`. Every run could read the App's private key. The container stops |
+| `every run can read the github app key` | WARN | `path`, `fix`. The same with `ALLOW_READABLE_APP_KEY=true` |
+| `data directory writable by others` | WARN | `path`, `hint`. Others can write to `/data` and so put a folder of their own in the place of the scheduler's |
+| `state directory reachable by others` | WARN | `path`, `reach`, `hint`. Others can open `/data/drs` |
+| `renovate runs do not inherit these variables` | INFO, or WARN for a request's variables | `source`, `settings`, `fix`. GitHub App mode only. Variables that are not in `RUN_KEEP_ENV` |
+| `renovate runs do not get this variable` | WARN | `source`, `setting`, `fix`. `RENOVATE_TOKEN` is set beside a GitHub App |
+| `a variable RUN_KEEP_ENV names is passed to renovate runs: each repository's code can read it` | WARN | `setting`, `holds`. The variable holds a GitHub token or a Redis login |
+| `RUN_UID_RANGE refused`, `UID table refused`, `state directory lock refused` | ERROR | `error`, `hint`. The container stops |
 | `ops listener started` | INFO | `address` |
 | `httpserver: dropped the ops host entries no Host can match; the Host check stays active` | WARN | `setting` (`ALLOWED_HOSTS`), `positions`, each dropped entry's position counting from 1, never its text. The other entries still apply |
 | `httpserver: host not allowed` | WARN | `host`, `reason`, `remote`, `request_id`. A request whose `Host` is not in `ALLOWED_HOSTS` got `403`, so add the name if it is your scraper or prober |
 | `ops listener stopped` | ERROR | `address`, `error`. `/metrics`, `/healthz` and `/readyz` stop answering, while the scheduler keeps running |
 | `github auth mode` | INFO | `mode` (`app` or `token`), and `app_id` and `installation_id` for an App |
-| `run timeout capped to the installation token's life` | INFO | `trigger`, `run_timeout`, `effective`. App mode only, before a run whose token expires before `RUN_TIMEOUT` would |
 | `github app configuration invalid` | ERROR | `error`, `hint`. The container stops |
 | `github app installation resolved` | INFO | `installation_id`. Logged when `GITHUB_APP_INSTALLATION_ID` is unset, with the first token, and again with the first token after a reinstall gives the installation a new ID |
 | `github app installation token issued` | INFO | `trigger`, `installation_id`, `expires_at` |
 | `github app token request failed` | ERROR | `trigger`, `error`, `hint`. The run fails and Renovate does not start |
+| `github app installation token not revoked; it ends at its expiry` | WARN | `trigger`, `expires_at`, `error`. GitHub did not take back a finished run's token, which stays good until `expires_at` |
+| `github app installation repositories not listed` | ERROR, or WARN while an outage is tolerated | `trigger`, `error`, `hint` |
+| `repository not in the github app installation` | ERROR | `trigger`, `repository`, `fix` |
 | `renovate run delayed: github app token rate-limited` | WARN | `trigger`, `error`, `retry_after`. GitHub rate-limited the token request. The run asks again after `retry_after` and starts then. The wait is not a failure |
 | `renovate run skipped: github app token unavailable` | WARN, or ERROR once such failures have lasted 2h | `trigger`, `error`, `failing_for`. GitHub kept failing or did not answer the token request, see [Repository errors](#repository-errors) |
 | `forgeapi credential refresh` | INFO or WARN | `family`, `instance`, `state`, `status`, `failure`. One line per token request the scheduler sends, after its retries, with the final status, `0` when GitHub never answered. WARN when no token came of it, except a rate-limited request, which logs INFO. After a reinstall the line also carries `installation` (the old ID) and `found` (the new one) |
 | `forgeapi request` | WARN | `op`, `status`, `kind`, `attempt`, `error` and forgeapi's other request fields. One line per failed request to GitHub during a token request or installation lookup, each retry included. A request that succeeds logs below WARN |
-| `startup run skipped: the last scheduled run succeeded within the interval` | INFO | `last_success`, `interval` |
+| `startup run skipped: the last scheduled run succeeded within the interval` | INFO | `last_success`, `counted_from`, `interval` |
 | `renovate run starting` | INFO | `trigger`, `repos`, `timeout` |
 | `renovate run complete` | INFO | `trigger`, `duration_ms` |
-| `cannot record the complete run; the last-success metric restarts at 0` | WARN | `path`, `error`. The record on `/data` that brings `last_success_timestamp_seconds` back after a restart was not written |
+| `repository finished` | INFO | `trigger`, `repository`, `result`, `exit_code`, `duration_ms`. One line per repository |
+| `discovery gave no repository list` | ERROR | `trigger`, `error`. Renovate could not list your repositories, so the run failed |
+| `discovery listed no repository` | WARN | `trigger`, `fix`. The run ends well with `result=discovery_empty` |
+| `discovery uses this filter; each repository's run gets one that names it alone` | INFO | `trigger`, `setting` |
+| `drs replaces this setting on the pass's runs` | WARN | `trigger`, `setting`. See [Renovate's own settings](configuration.md#renovates-own-settings) |
+| `renovate pass ran out of time` | ERROR | `trigger`, `timeout`, `repos_left`, the repositories that wait for the next run |
+| `repository state removed` | INFO | `trigger`, `repository`, `uid`. The App is no longer installed on that repository, so its folder went |
+| `repositories whose last run was contained run last` | INFO | `trigger`, `repositories`, how many |
+| `cannot record the complete run; after a restart the last-success metric starts from the last record the volume kept` | WARN | `path`, `error` |
+| `cannot record the run outcome; the next boot judges the schedule by the last record the volume kept` | WARN | `path`, `error` |
 | `renovate run failed` | ERROR | `trigger`, `duration_ms`, `error`, and `likely_cause` and `fix` after a heap exhaustion |
 | `renovate run ended in a repository error` | WARN, or ERROR once such failures have lasted 2h | `trigger`, `duration_ms`, `error`, `likely_cause`, `fix`, `failing_for`. See [Repository errors](#repository-errors) |
 | `renovate runs recovered` | INFO | `trigger`, `scope`, `failing_for`. The first good run after repository errors or token outages |
 | `renovate run timed out` | ERROR | `trigger`, `duration_ms`, `timeout` |
-| `base directory preflight failed` | ERROR | `path`, `error`, `hint` |
+| `state directory preflight failed`, `runtime directory preflight failed`, `repository state directory preflight failed` | ERROR | `path`, `error`, `hint`. The container stops |
+| `repository state folder preflight failed` | ERROR | `trigger`, `repository`, `error`, `fix`. That repository did not run |
 | `cannot start the ops listener` | ERROR | `error`. The container stops |
-| `halting run admission: renovate run process group survived its stop` | ERROR | `trigger` |
+| `halting run admission: a run's processes were not proven gone` | ERROR | `trigger`, `error`. The container stops, and its restart ends what was left |
 | `trigger request rejected` | WARN | `repos`, `reason` |
 | `run cancelled by shutdown` | WARN | `stage`, `trigger`, `repos` |
 | `http` | INFO, or DEBUG for `/metrics`, `/healthz` and `/readyz` | `method`, `path`, `status`, `duration_ms`, `request_id`. One line per request to the metrics listener |
@@ -137,7 +162,7 @@ The dashboard is versioned with the image, and the `grafana-dashboard.json` of r
 
 ## Repository errors
 
-The scheduler runs Renovate with `RENOVATE_EXIT_CODE_FOR_ERRORS=true` unless you set it, so a run in which a repository ends in an error exits with a code that names the first such error. Renovate still processes the other repositories, so their updates land:
+The scheduler runs Renovate with `RENOVATE_EXIT_CODE_FOR_ERRORS=true`, so a repository that ends in an error exits with a code that names it. The other repositories still run, so their updates land:
 
 | Exit code | The repository ended in |
 | --- | --- |
@@ -152,7 +177,7 @@ A platform outage causes most of these, so one is not yet a failure. The schedul
 
 Each of these lines carries `failing_for`, how long such failures have lasted. Once that reaches 2 hours with no good run in between, the same line is written at ERROR instead, and that run fails: health turns unhealthy, the `run` command exits 1 and `RenovateRunFailed` fires. Each failing run after it fails too, until a good one. The first failing run of a series is always a warning, however long it ran. At an hourly cadence the third failing run is the first to fail, or the second when the built-in schedule's first two failing runs take an hour or more together. With the 6-hour default it is the second. Full runs and runs scoped to repositories keep separate clocks, so frequent good scoped runs cannot reset the full run's clock: its ERROR line and exit code still report the fault. Health follows the last run, though, so a good scoped run turns it healthy again. A restart starts the clock again. The first good run after such failures logs `renovate runs recovered` with how long they lasted.
 
-Renovate's `Repository finished` line names the repository and its `result`, such as `external-host-error`. Set `RENOVATE_EXIT_CODE_FOR_ERRORS=false` on the container to keep Renovate's own behaviour, as [Renovate's own settings](configuration.md#renovates-own-settings) explains.
+Renovate's `Repository finished` line names the repository and its `result`, such as `external-host-error`.
 
 ## Knowing the app is alive
 
@@ -162,9 +187,9 @@ Renovate's `Repository finished` line names the repository and its `result`, suc
 | `/readyz` | `GET`, `HEAD` | the same port | none | `200 {"status":"ok"}` once the container has started, whether or not GitHub answers, or `503 {"status":"unhealthy","reasons":[...]}` from the start of a shutdown |
 | `/metrics` | `GET` | the same port | none, so keep the port on your network | Prometheus text format |
 
-**What healthy means.** The last completed run succeeded, or failed in a way that is still tolerated, and the container is not shutting down. With the built-in schedule, the container is also unhealthy from start until a due startup run succeeds. It is unhealthy too when no run has finished for twice `RUN_INTERVAL` plus `RUN_TIMEOUT`, 13 hours at the defaults. In GitHub App mode each run starts with a token request of up to 2 minutes, so that time is 2 minutes longer. A run waiting out a GitHub App token rate limit keeps a healthy verdict fresh, so the wait does not count as a stopped schedule, and an unhealthy verdict stays unhealthy. `/healthz` names which of these failed in `reasons`. GitHub being unreachable makes the container unhealthy only once the failures it causes have lasted 2 hours. [How it works](how-it-works.md#health) explains how the container decides.
+**What healthy means.** The last completed run succeeded, or failed in a way that is still tolerated, and the container is not shutting down. With the built-in schedule, the container is also unhealthy from start until a due startup run succeeds. It is unhealthy too when no run has finished for twice `RUN_INTERVAL` plus `RUN_TIMEOUT`, 13 hours at the defaults. A run waiting out a GitHub App token rate limit keeps a healthy verdict fresh, so the wait does not count as a stopped schedule, and an unhealthy verdict stays unhealthy. `/healthz` names which of these failed in `reasons`. GitHub being unreachable makes the container unhealthy only once the failures it causes have lasted 2 hours. [How it works](how-it-works.md#health) explains how the container decides.
 
-**Docker health.** The image checks itself every 30 seconds with `docker-renovate-scheduler health`, which reads the health file the app refreshes at `/dev/shm/docker-renovate-scheduler.healthy`. If that file cannot be written, the check passes and the log says so once, while `/healthz` on the metrics listener still gives the true answer. Docker marks the container unhealthy after 3 failures, and allows 10 minutes after a start. Docker's health status notifies nobody on its own, and Docker does not restart an unhealthy container.
+**Docker health.** The image checks itself every 30 seconds with `docker-renovate-scheduler health`, which reads the health file the app refreshes at `/run/drs/healthy`. Docker marks the container unhealthy after 3 failures, and allows 10 minutes after a start. Docker's health status notifies nobody on its own, and Docker does not restart an unhealthy container.
 
 **Who is told.**
 

@@ -1,16 +1,19 @@
 # Configuration
 
-This page covers the scheduler's settings in full and GitHub App authentication. It also covers the optional metrics page, the two scheduling modes, running the container as another user and the memory a Renovate run needs. It is for readers who go past the quick start. Renovate's own settings are documented in Renovate's [self-hosted configuration](https://docs.renovatebot.com/self-hosted-configuration/).
+This page covers the scheduler's settings in full and GitHub App authentication. It also covers what each run gets, the tools in the image, the optional metrics page, the two scheduling modes and the memory a Renovate run needs. It is for readers who go past the quick start. Renovate's own settings are documented in Renovate's [self-hosted configuration](https://docs.renovatebot.com/self-hosted-configuration/).
 
 ## Settings
 
-The scheduler reads these environment variables at start. They sit outside the `RENOVATE_*` names, so Renovate never reads them as its own options. The three `GITHUB_APP_*` settings are in [GitHub App authentication](#github-app-authentication).
+The scheduler reads these environment variables at start and never hands them to Renovate. The three `GITHUB_APP_*` settings are in [GitHub App authentication](#github-app-authentication).
 
 - `RUN_INTERVAL`, default `6h`, is the time between runs as a Go duration, such as `6h`, `1h` or `30m`. `off`, `disabled` and `0` turn the built-in schedule off, and runs then start only when your own scheduler asks. An unset, negative or unreadable value means `6h`, and a value under `1s` means `1s`.
-- `RUN_TIMEOUT`, default `1h`, is the longest one Renovate run may take, as a Go duration. A run past it is stopped and fails. A zero or negative value means `1h`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
-- `LOG_LEVEL`, default `info`, is read by the scheduler and by Renovate. Both honor `debug`, `info`, `warn` and `error`. Renovate also accepts `trace` and `fatal`, and the scheduler then logs that it does not recognize the value and uses `info` for its own lines. Any other value, including `warning` and forms such as `warn+1`, stops Renovate from starting. With the built-in schedule the container then never turns healthy. The log alert rules in `alerts/logql.yaml` read an `info` record, so they stop at `warn` or `error`.
+- `RUN_TIMEOUT`, default `1h`, is the longest one run over all its repositories may take, as a Go duration. Each repository may take 15 minutes of it. What is left when the time is up waits for the next run, and the run counts as failed. A zero or negative value means `1h`. A first run over many repositories takes longer than the later ones, so raise it when the log says `renovate pass ran out of time`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
+- `LOG_LEVEL`, default `info`, is read by the scheduler. Renovate reads it too, in GitHub App mode only when `RUN_KEEP_ENV` lists it. Both honor `debug`, `info`, `warn` and `error`. Renovate also accepts `trace` and `fatal`, and the scheduler then logs that it does not recognize the value and uses `info` for its own lines. Any other value, including `warning` and forms such as `warn+1`, stops Renovate from starting. With the built-in schedule the container then never turns healthy. The log alert rules in `alerts/logql.yaml` read an `info` record, so they stop at `warn` or `error`.
 - `METRICS_LISTEN_ADDR`, unset by default, is the address of an optional Prometheus metrics page, as [The metrics page](#the-metrics-page) explains.
 - `ALLOWED_HOSTS`, unset by default, is the comma-separated `Host` names or IP addresses that page answers, as [The metrics page](#the-metrics-page) explains.
+- `RUN_KEEP_ENV`, unset by default, is the comma-separated names of the variables that every run gets in GitHub App mode. [What a run gets](#what-a-run-gets) explains it.
+- `RUN_UID_RANGE`, default `200000-200999`, is the range of user numbers the runs use. The first is for listing your repositories, and each repository gets one of the others. Choose a wider range when you have more than 999 repositories. The scheduler stops at start when the range holds 0, a number above 2147483647, or a user or group of the image.
+- `ALLOW_READABLE_APP_KEY`, default `false`, lets the scheduler start although every run can read the App's private key. [Security](hardening.md#the-github-apps-private-key) says why it refuses otherwise.
 
 ## The metrics page
 
@@ -22,44 +25,103 @@ The container listens before its first run. An address it cannot listen on, malf
 
 ## Renovate's own settings
 
-Renovate reads its whole configuration from its own `RENOVATE_*` variables, a `config.js` or another config file, and the scheduler passes them on unchanged. [`config.js.example`](../config.js.example) is a starting point for a file, mounted at `/usr/src/app/config.js`. Renovate needs a bot account token and either autodiscovery or a repository list:
+Renovate reads its configuration from its own `RENOVATE_*` variables and from a `config.js`. With a GitHub App, put them into `config.js`: copy [`config.js.example`](../config.js.example) and mount it at `/usr/src/app/config.js`, as `compose.yaml` does. With `RENOVATE_TOKEN`, use either.
 
-- `RENOVATE_TOKEN`, the platform token of the bot account.
-- `RENOVATE_AUTODISCOVER=true`, or `RENOVATE_REPOSITORIES` with the list of repositories to process.
+Renovate needs either autodiscovery or a list of repositories, `autodiscover: true` or `repositories: [...]`. `repositoryCache: 'enabled'` and the volume on `/data` let later runs fetch each repository instead of cloning it. The image sets git's `fetch.followRemoteHEAD` to `always`, so a fetch picks up a repository whose default branch changed.
 
-These settings suit this always-on container:
+Keep secrets out of `config.js`, because every run reads it. [What a run gets](#what-a-run-gets) shows where they go.
 
-- `RENOVATE_GITHUB_COM_TOKEN`, a github.com token Renovate uses to fetch changelogs when your platform is not github.com, and to stay under GitHub's rate limit.
-- `RENOVATE_PERSIST_REPO_DATA=true` and `RENOVATE_REPOSITORY_CACHE=enabled`. Later runs then fetch each repository instead of cloning it, and reuse Renovate's caches. Keep `/data` on a volume for this to work. The image sets git's `fetch.followRemoteHEAD` to `always`, so a fetch picks up a repository whose default branch changed; Renovate reads the default branch from the kept clone.
-- `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, which keeps the package cache bounded. [Memory and the package cache](#memory-and-the-package-cache) explains why.
+Because each repository has a Renovate of its own, some of Renovate's settings work differently here:
 
-The scheduler adds one setting when you have not set it: Renovate runs with `RENOVATE_EXIT_CODE_FOR_ERRORS=true`. Without it, Renovate exits 0 when a repository ends in an error, such as a clone the platform refused. The run is then reported complete and the container stays healthy, even when no repository was processed. With it, the scheduler logs the error as a warning naming its kind, and fails runs once such errors have lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
+| Setting | What happens |
+| --- | --- |
+| `binarySource` | always `global`: Renovate uses [the tools in the image](#the-tools-in-the-image) |
+| `persistRepoData`, `inheritConfigStrict`, `exitCodeForErrors` | always on. A repository that ends in an error is reported, as [Repository errors](monitoring.md#repository-errors) explains |
+| `baseDir`, `cacheDir` | always the repository's own folder under `/data/state` |
+| `redisUrl` | always off, because one shared cache would let one repository change what another one reads |
+| `autodiscoverFilter` | decides which repositories there are. Each run then gets a filter that names its repository alone |
+| `writeDiscoveredRepos` | set by the scheduler |
+| `deleteConfigFile`, `deleteAdditionalConfigFile` | always off, because every run reads the files |
+| `reportType` with a fixed file or address | each repository writes its report there, so the last one stays |
+| `platform: local` | refused at start. It works on the current folder and knows no list of repositories |
+| `logLevelRemap` | do not lower `fatal`. A run that stops before its repository would then count as complete |
 
-To keep Renovate's own behaviour, set `RENOVATE_EXIT_CODE_FOR_ERRORS=false` on the container, or in the environment of the `run` command. A `config.js` value does not do this, because Renovate ranks its environment variables above its config file.
+A repository that is deleted or renamed after the list was made ends in one harmless repository error.
+
+## What a run gets
+
+With a GitHub App, a run starts with an almost empty environment: its own folders, its token, and `PATH`, `LANG`, `LC_ALL`, `BASH_ENV` and `ENV` from the image. Every other variable of the container stays outside unless you name it in `RUN_KEEP_ENV`:
+
+```yaml
+    environment:
+      LOG_FORMAT: "json"
+      RENOVATE_X_SQLITE_PACKAGE_CACHE: "true"
+      RENOVATE_HOST_RULES: "${RENOVATE_HOST_RULES}"  # logins of private registries, set in .env
+      RUN_KEEP_ENV: "LOG_FORMAT,RENOVATE_X_SQLITE_PACKAGE_CACHE,RENOVATE_HOST_RULES"
+```
+
+A listed variable goes to every run, so the code of every repository can read it. List a secret only when each repository may know it, and give it the narrowest rights you can, such as read-only access to one registry. The scheduler warns at start about each listed variable that holds a GitHub token, and names in one line the variables your runs do not get.
+
+`RENOVATE_TOKEN` is not needed with a GitHub App and never reaches a run. A `RENOVATE_CONFIG` variable must be plain JSON for the scheduler to find a token in it.
+
+With `RENOVATE_TOKEN` instead of an App, a run gets every variable of the container except the scheduler's own settings.
+
+## The tools in the image
+
+Renovate starts a language's own package manager to update its lockfiles. The image is read-only, so Renovate cannot install one and uses what the image holds: git, Go, Node.js with npm, and Python with uv.
+
+When a repository needs another tool, such as pnpm or Cargo, Renovate opens the pull request without the updated lockfile and marks it with a red `renovate/artifacts` check. Add the tool in an image of your own:
+
+```dockerfile
+FROM ghcr.io/cplieger/docker-renovate-scheduler:latest
+RUN install-tool pnpm 10.28.0
+```
+
+[containerbase](https://github.com/containerbase/base) lists the tools `install-tool` knows.
+
+## Without a GitHub App
+
+For another platform, or to use the token of a bot account, set `RENOVATE_TOKEN` and leave out the `GITHUB_APP_*` settings, the key and `RUN_KEEP_ENV`. Keep the rest of `compose.yaml`:
+
+```yaml
+    environment:
+      RUN_INTERVAL: "6h"
+      LOG_FORMAT: "json"
+      RENOVATE_X_SQLITE_PACKAGE_CACHE: "true"
+      RENOVATE_PLATFORM: "gitlab"
+      RENOVATE_ENDPOINT: "https://gitlab.example.com/api/v4"
+      RENOVATE_AUTODISCOVER: "true"
+      RENOVATE_TOKEN: "${RENOVATE_TOKEN}"  # the bot account's token, set in .env
+      RENOVATE_GITHUB_COM_TOKEN: "${RENOVATE_GITHUB_COM_TOKEN}"  # read-only, for changelogs and GitHub's rate limit
+```
+
+Every run then holds the same token, so code of one repository can use it on every repository that token opens. Give the bot account access to the repositories Renovate looks after and to nothing else.
+
+In this mode the scheduler knows a repository by its name. A renamed one starts with an empty folder, and the old folder stays. So do the old folders when you change from a token to an App. `/data/drs/uids.json` names the number of each repository, and you can delete `/data/state/<number>` while the container is stopped.
 
 ## GitHub App authentication
 
-On github.com, Renovate can run with a GitHub App installation token instead of a personal access token. A personal token acts as its user. Renovate's GitHub API calls then share that user's hourly [rate limit](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api) with every other tool on the same account. Renovate's GitHub support makes many GraphQL calls, and a busy account runs out. An App installation has its own limit, which grows with the number of repositories it is installed on. Installation tokens last one hour, so the scheduler gets a new one for every run.
+On github.com, use a GitHub App. Each repository's run then gets a token that opens that repository alone, which no personal token can do. An App also has its own rate limit. A personal token acts as its user. Renovate's GitHub API calls then share that user's hourly [rate limit](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api) with every other tool on the same account. Renovate's GitHub support makes many GraphQL calls, and a busy account runs out. An App installation has its own limit, which grows with the number of repositories it is installed on. Installation tokens last one hour at most. The scheduler gets a new one for each repository and withdraws it when that repository's Renovate ends.
 
 Set these three settings on the container:
 
 - `GITHUB_APP_ID`, the App ID from the App's settings page.
-- `GITHUB_APP_PRIVATE_KEY_FILE`, the absolute path inside the container to the App's private key, the `.pem` file GitHub generates. Mount it read-only, as a Docker secret or a bind mount, readable by the container's user. The scheduler reads the key from this file only. Putting the key itself in `GITHUB_APP_PRIVATE_KEY` stops the container at start.
+- `GITHUB_APP_PRIVATE_KEY_FILE`, the absolute path inside the container to the App's private key, the `.pem` file GitHub generates. Mount it read-only from a file that only root can read, as `compose.yaml` does. The scheduler reads the key from this file only, and stops at start when every run could read it. Putting the key itself in `GITHUB_APP_PRIVATE_KEY` stops the container at start.
 - `GITHUB_APP_INSTALLATION_ID`, optional. When unset, the first run looks up the App's installations and uses the only one. With more than one, that run fails and its log line says how many there are, so set the ID.
 
 ```yaml
     environment:
       GITHUB_APP_ID: "123456"
       GITHUB_APP_INSTALLATION_ID: "7890123"
-      GITHUB_APP_PRIVATE_KEY_FILE: "/run/secrets/github-app.pem"
+      GITHUB_APP_PRIVATE_KEY_FILE: "/run/secrets/app.pem"
     volumes:
       - "./data:/data"
-      - "./github-app.pem:/run/secrets/github-app.pem:ro"
+      - "/etc/docker-renovate-scheduler/app.pem:/run/secrets/app.pem:ro"  # sudo install -D -m 0400 -o 0 -g 0
 ```
 
-Before each run, the scheduler signs a short-lived token with the private key and exchanges it at GitHub's REST API for an installation token. That run's Renovate gets it as `RENOVATE_TOKEN`. It replaces any `RENOVATE_TOKEN` set on the container or passed with `docker exec -e`. It also wins over a token in `config.js`, because Renovate prefers environment variables to its config file.
+Before each repository, the scheduler signs a short-lived token with the private key and exchanges it at GitHub's REST API for an installation token. That repository's Renovate gets it as `RENOVATE_TOKEN`. It replaces any `RENOVATE_TOKEN` set on the container or passed with `docker exec -e`. It also wins over a token in `config.js`, because Renovate prefers environment variables to its config file. To list your repositories, the scheduler uses a token that may read their names and nothing else.
 
-A request that never reached GitHub, such as a refused connection, is retried with growing waits, up to four attempts, the last ending within two minutes. A request that may have reached GitHub is sent once per run, so a server error or a dropped connection skips that run rather than risk minting a second token. When GitHub keeps failing, answers in a way that settles nothing or does not answer, the run is skipped with a warning until that has lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
+A request that never reached GitHub, such as a refused connection, is retried with growing waits, up to four attempts, the last ending within two minutes. A request that may have reached GitHub is sent once, so a server error or a dropped connection skips the rest of that run rather than risk making a second token. When GitHub keeps failing, answers in a way that settles nothing or does not answer, the run is skipped with a warning until that has lasted 2 hours, as [Repository errors](monitoring.md#repository-errors) explains.
 
 When GitHub rate-limits the request, the run is delayed instead: the scheduler logs `renovate run delayed: github app token rate-limited`, asks GitHub again once the wait GitHub asked for has passed, or after 1 minute, doubling up to 15, when GitHub named none, and starts Renovate when a token arrives. Runs queued behind it wait their turn. The delay is not a failure: when no failure came before it, a failure after it counts from the end of the wait. A shutdown during the wait cancels the run.
 
@@ -88,15 +150,19 @@ The App needs no webhook. Renovate's [GitHub App guide](https://docs.renovatebot
 
 Some things still need a personal token. GitHub's container and package registries accept only a [personal access token (classic)](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic), so a `ghcr.io` host rule for private images keeps one with `read:packages`. Registry pulls do not count against the GraphQL limit.
 
-A run must finish while its token is valid. Renovate reads its token once, at start, so the scheduler cannot renew it during a run. In App mode a run therefore stops 2 minutes before its token expires, even when `RUN_TIMEOUT` is longer. For GitHub's one-hour tokens that is about 58 minutes after the token request. The scheduler measures that hour on the container's clock from the token request, so a clock running behind GitHub's cannot stretch a run past its token. Such a run first logs `run timeout capped to the installation token's life`.
+A repository's run gets at most 15 minutes, well inside the hour its token lasts.
+
+### Shared presets
+
+A run's token opens one repository, so Renovate cannot read a preset from another private repository. Keep a shared preset in a public repository, or in the repository that uses it. Otherwise that repository's run ends in a configuration error that says the preset was not found. If you need private shared presets, use `RENOVATE_TOKEN` as [Without a GitHub App](#without-a-github-app) shows, and weigh what every run can then reach.
 
 ## The built-in schedule
 
 Set `RUN_INTERVAL` to a duration. The container runs Renovate at start when a run is due, then once every interval, with nothing else to set up.
 
-A run is due at start when no successful scheduled run finished within the last interval. The scheduler writes the time and the result of each scheduled run to `.docker-renovate-scheduler-last-run` in `RENOVATE_BASE_DIR`, which is `/data` in this image. With `/data` on a volume, that record survives a recreate for an image update or a config change, so a recreate adds no run. The next run comes one `RUN_INTERVAL` after the previous one, not one interval after the start, so a restart does not delay it either.
+A run is due at start when no successful scheduled run finished within the last interval. The scheduler writes the time and the result of each scheduled run to `/data/drs/last-run`. With `/data` on a volume, that record survives a recreate for an image update or a config change, so a recreate adds no run. The next run comes one `RUN_INTERVAL` after the previous one, not one interval after the start, so a restart does not delay it either.
 
-A failed last run is due again at start. A fixed setting, such as a corrected `RENOVATE_TOKEN`, then shows its effect at the next recreate instead of one interval later. Runs started with `docker exec` never write the record. Without a volume on `/data`, the record is lost and the container runs at every start.
+A failed last run is due again at start. A fixed setting, such as a corrected `GITHUB_APP_ID`, then shows its effect at the next recreate instead of one interval later. Runs started with `docker exec` never write the record. Without a volume on `/data`, the record is lost and the container runs at every start.
 
 To start a run at any time, run `docker exec renovate docker-renovate-scheduler run`.
 
@@ -113,11 +179,11 @@ The `run` command hands the request to the scheduler and waits until that run en
 
 The run's full Renovate output goes to the container log. Your scheduler's own log shows only the command's short lines, `triggered run accepted`, `triggered run started`, then `triggered run complete`, `triggered run tolerated a failure` or `triggered run failed` with a `reason`. Read the detail of a run from `docker logs` or your log store, and its result from the exit code.
 
-The environment of the `docker exec` goes with the request. `docker exec -e RENOVATE_AUTODISCOVER=false renovate docker-renovate-scheduler run owner/repo` runs Renovate for that repository with that setting. The command needs no entrypoint prefix, because the scheduler starts every run through the image's own entrypoint and so with Renovate's full tool environment.
+The environment of the `docker exec` goes with the request. `docker exec -e RENOVATE_DRY_RUN=full renovate docker-renovate-scheduler run owner/repo` runs Renovate for that repository with that setting. With a GitHub App, a request can set only the names in `RUN_KEEP_ENV`, so list `RENOVATE_DRY_RUN` there first. With a GitHub App, a repository the App is not installed on fails with `repository not in the github app installation`.
 
-Run the command as the user the container runs as, `12021` unless Compose `user:` sets another. The scheduler's socket in `/tmp` accepts only that user. A `docker exec` uses that user by default. A run from another user fails at once with `cannot reach the scheduler daemon` and `permission denied`.
+Run the command as root, which a `docker exec` does by default. A run from another user fails at once with `cannot reach the scheduler daemon` and `permission denied`.
 
-This example runs Renovate every 6 hours from [Ofelia](https://github.com/mcuadros/ofelia). Set its `user` label to the container's user:
+This example runs Renovate every 6 hours from [Ofelia](https://github.com/mcuadros/ofelia). Set its `user` label to root:
 
 ```yaml
     environment:
@@ -126,42 +192,15 @@ This example runs Renovate every 6 hours from [Ofelia](https://github.com/mcuadr
       ofelia.enabled: "true"
       ofelia.job-exec.renovate-run.schedule: "@every 6h"
       ofelia.job-exec.renovate-run.command: "docker-renovate-scheduler run"
-      ofelia.job-exec.renovate-run.user: "12021"  # the user the container runs as
+      ofelia.job-exec.renovate-run.user: "root"  # the only user the scheduler answers
       ofelia.job-exec.renovate-run.no-overlap: "true"
 ```
 
 Requests run strictly one at a time, in the order they arrive. A request that arrives during a run is neither dropped nor merged. It waits, runs with its own repositories and environment, and its `run` command exits with its own result. Renovate runs are safe to repeat, so a burst of requests costs only time. Up to 16 requests can wait. A request that arrives when 16 are waiting is refused at once, with exit 1 and the reason. Ofelia's `no-overlap` keeps its own runs from piling up in that queue.
 
-## Running as another user
+## The container's user
 
-Keep the container's default user. It is Renovate's non-root user, UID 12021, with a writable home, and Renovate then installs the tools it needs and updates lockfiles with no extra settings.
-
-A Compose `user:` line that sets another user, such as `1000:1000` to match a folder you own, has no home directory, because `HOME` is `/`. Every tool cache that lives under the home folder is then read-only, and two things break, neither of them visibly in the container log:
-
-- Renovate cannot install tools on demand, because it cannot write to `/opt/containerbase`.
-- Lockfiles are not updated. `go mod tidy` cannot refresh `go.sum` and `npm install` cannot refresh `package-lock.json`. Renovate still opens the PR, with only `go.mod` or `package.json` changed, and the repository's CI then fails with `missing go.sum entry` or an `npm ci` lockfile error.
-
-Renovate reports the second failure on the PR itself, as a red `renovate/artifacts` status check. Its own log line for it is at `debug`, so at `LOG_LEVEL=info` the container log does not show it.
-
-The scheduler logs a warning at start when it runs as another user and `RENOVATE_CUSTOM_ENV_VARIABLES` names no cache or tool-path variable. The check looks at the variable names only. It tells you that you set up the fix, not that the paths are right.
-
-To run as another user, use the tools built into the image and send every cache to a writable folder on the volume:
-
-```yaml
-    user: "1000:1000"  # your user
-    environment:
-      RENOVATE_BINARY_SOURCE: "global"  # use the tools in the image, install nothing at run time
-      GOPATH: "/data/go"
-      GOCACHE: "/data/.cache/go-build"  # Go
-      npm_config_cache: "/data/.npm"  # Node and npm
-      # Renovate passes only some variables to the commands it runs. GOPATH is one of them,
-      # GOCACHE and npm_config_cache are not, so name them here:
-      RENOVATE_CUSTOM_ENV_VARIABLES: '{"GOPATH":"/data/go","GOCACHE":"/data/.cache/go-build","npm_config_cache":"/data/.npm"}'
-    volumes:
-      - "./data:/data"  # give ./data to your user on the host
-```
-
-Add one cache line for each package manager Renovate updates in your repositories, such as pip or cargo, and give the `data` folder to your user with `sudo chown 1000:1000 data`. If that is more than you want to manage, keep the default user.
+The container runs as root with three capabilities, because it starts each repository's Renovate as a user of its own. Do not set a Compose `user:` line. [Security](hardening.md#what-the-container-is-allowed-to-do) explains the rights and how to check them.
 
 ## Memory and the package cache
 
@@ -178,7 +217,7 @@ A run that reaches that ceiling ends with `FATAL ERROR: Ineffective mark-compact
 
 Renovate's default package cache, a folder of files, makes every run cost more as it grows. Renovate cleans that cache after each run, and the cleanup reads the whole folder into memory at once, so its cost follows the size of the cache, not the number of repositories.
 
-On one always-on container scanning 55 repositories every hour, the folder reached 3.1 million files and 44 GB in three months, plus a 1.3 GB index. The cleanup then took 800 MB of memory in one block. Past the heap ceiling the cleanup cannot finish, nothing is removed, and the cache only grows, so the failure never ends by itself.
+On one always-on container scanning 55 repositories every hour, when all of them still shared one cache, the folder reached 3.1 million files and 44 GB in three months, plus a 1.3 GB index. The cleanup then took 800 MB of memory in one block. Past the heap ceiling the cleanup cannot finish, nothing is removed, and the cache only grows, so the failure never ends by itself.
 
 `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, one of [Renovate's experimental settings](https://docs.renovatebot.com/self-hosted-experimental/), stores the cache in SQLite instead. Its cleanup is one indexed `DELETE`, with no walk through a folder and no files left behind. On the same container the cache went from 45 GB to 4.7 MB, and runs that had failed after 131 to 180 seconds finished in 52 to 77 seconds, faster than before the cache grew. A folder that size also keeps hundreds of MB of the kernel's file-name cache charged to the container's memory, which node cannot see when it picks its ceiling. That charge goes away with the folder.
 

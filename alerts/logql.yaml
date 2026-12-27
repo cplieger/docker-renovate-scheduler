@@ -58,5 +58,5 @@ groups:
           description: >
             The scheduler logged `daemon stopped` and exited. Its `error`
             field names the cause, such as invalid GitHub App settings, an
-            unwritable base directory or a process that survived a run.
+            unusable data folder or a process that survived a run.
             Docker's restart policy decides whether it starts again.
