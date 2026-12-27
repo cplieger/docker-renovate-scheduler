@@ -110,7 +110,7 @@ The scheduler reads these settings once at start, so recreate the container afte
 | `RUN_KEEP_ENV` | With a GitHub App, the comma-separated names of the variables every run gets. Each repository's code can read them | _(unset)_ |
 | `LOG_LEVEL` | `debug`, `info`, `warn` or `error` for the scheduler, and for Renovate when it gets the variable. Log alert rules need `info` or `debug` | `info` |
 | `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page, `/healthz` and `/readyz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
-| `ALLOWED_HOSTS` | Comma-separated `Host` names or IPs the port serves, such as `renovate`. Unset, only the container's own requests pass. A bad entry is dropped and logged | _(unset)_ |
+| `ALLOWED_HOSTS` | Comma-separated `Host` names the port serves, such as `renovate`. An IP address needs no entry. A bad entry is dropped and logged | _(unset)_ |
 | `GITHUB_APP_ID` | Your GitHub App's ID. With `GITHUB_APP_PRIVATE_KEY_FILE`, each repository's run gets a fresh token for that repository alone | _(unset)_ |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Absolute path inside the container to the App's private key file, a read-only mount only root can read | _(unset)_ |
 | `GITHUB_APP_INSTALLATION_ID` | The installation to use. Unset, the scheduler uses the App's only installation | _(unset)_ |
@@ -150,7 +150,7 @@ The healthcheck reads a health file the scheduler refreshes after each run. Unhe
 - A run fails with `exit status 134` and a `likely_cause` field. Node most likely ran out of heap memory. Set `mem_limit` to 3g or more and keep `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, as [Memory and the package cache](docs/configuration.md#memory-and-the-package-cache) explains.
 - A `docker exec` run fails with `cannot reach the scheduler daemon`. It ran as another user than root, so set Ofelia's `user` label to `root`.
 - Renovate's PRs have a red `renovate/artifacts` check and a stale lockfile. The repository needs a tool the image does not hold, so see [The tools in the image](docs/configuration.md#the-tools-in-the-image).
-- A scrape or a health probe gets `403` with `host_not_allowed`. Add the name or address it uses to `ALLOWED_HOSTS`.
+- A scrape or a health probe gets `403` with `host_not_allowed`. Add the name it uses to `ALLOWED_HOSTS`.
 
 ## Monitoring
 

@@ -331,8 +331,8 @@ func TestDaemonServesHealthzOnTheMetricsAddress(t *testing.T) {
 	}
 }
 
-// ALLOWED_HOSTS reaches the listener: an unset list serves only the
-// container's own requests, a set one refuses an unlisted Host with
+// ALLOWED_HOSTS reaches the listener: an unset list serves an IP address and
+// localhost, a set one refuses an unlisted name with
 // host_not_allowed, and an entry no Host can match is dropped with one Warn
 // line naming the setting and its zero-based position, never its text, while
 // the other entries still apply.
@@ -374,7 +374,10 @@ func TestServeOpsAppliesAllowedHosts(t *testing.T) {
 	}
 	unset := serve([]string{""})
 	if code, _ := get(unset, "localhost"); code != http.StatusOK {
-		t.Errorf("an unset ALLOWED_HOSTS answered %d for the container's own request, want 200", code)
+		t.Errorf("an unset ALLOWED_HOSTS answered %d for localhost, want 200", code)
+	}
+	if code, _ := get(unset, "192.0.2.10:9470"); code != http.StatusOK {
+		t.Errorf("an unset ALLOWED_HOSTS answered %d for an IP address, want 200", code)
 	}
 	if code, body := get(unset, "anything.example"); code != http.StatusForbidden || !strings.Contains(body, "host_not_allowed") {
 		t.Errorf("an unset ALLOWED_HOSTS answered %d %q for a foreign Host, want 403 host_not_allowed", code, body)

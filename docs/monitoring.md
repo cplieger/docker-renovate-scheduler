@@ -13,7 +13,7 @@ This page covers what docker-renovate-scheduler reports, how to get alerts from 
 
 ## Metrics
 
-Set `METRICS_LISTEN_ADDR` to an address such as `:9470`, and reach it over a private network. The container then serves Prometheus metrics at `/metrics`, a health check at `/healthz` and a readiness check at `/readyz` on it. Left unset, the image opens no port. The page has no login, so keep the port on your network. `ALLOWED_HOSTS` lists the `Host` names it serves: a request whose `Host` is not listed gets `403` with the code `host_not_allowed`. Only a request made inside the container to a loopback name or address (`localhost`, any `127.0.0.0/8` address or `::1`), or to the container's own address, passes unlisted. Unset, a scraper is refused until you list the name it scrapes, such as `renovate` for a target of `renovate:9470`. An entry that is not a bare host name or IP address with an optional port is dropped with one start warning, and the other entries still apply. An address the container cannot listen on stops it at start with `cannot start the ops listener`.
+Set `METRICS_LISTEN_ADDR` to an address such as `:9470`, and reach it over a private network. The container then serves Prometheus metrics at `/metrics`, a health check at `/healthz` and a readiness check at `/readyz` on it. Left unset, the image opens no port. The page has no login, so keep the port on your network. `ALLOWED_HOSTS` lists the `Host` names it serves. If your scraper calls the container by a name, list that name, such as `renovate` for a target of `renovate:9470`. A request with any other name gets `403` with the code `host_not_allowed`, and your graphs stay empty. An IP address and `localhost` need no entry. An entry that is not a bare host name or IP address with an optional port is dropped with one start warning, and the other entries still apply. An address the container cannot listen on stops it at start with `cannot start the ops listener`.
 
 Every series starts with `renovate_scheduler_`. `scope` is `full` for a run over every repository and `scoped` for a run that named repositories, and a scope's run series appear at its first completed run. After a restart, the counters start again from 0, and the full scope's last success comes back from `/data`.
 
@@ -81,7 +81,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `RUN_UID_RANGE refused`, `UID table refused`, `state directory lock refused` | ERROR | `error`, `hint`. The container stops |
 | `ops listener started` | INFO | `address` |
 | `httpserver: dropped the ops host entries no Host can match; the Host check stays active` | WARN | `setting` (`ALLOWED_HOSTS`), `positions`, each dropped entry's position counting from 1, never its text. The other entries still apply |
-| `httpserver: host not allowed` | WARN | `host`, `reason`, `remote`, `request_id`. A request whose `Host` is not in `ALLOWED_HOSTS` got `403`, so add the name if it is your scraper or prober |
+| `httpserver: host not allowed` | WARN | `host`, `reason`, `remote`, `request_id`. A request by a name that is not in `ALLOWED_HOSTS` got `403`, so add the name if it is your scraper or prober |
 | `ops listener stopped` | ERROR | `address`, `error`. `/metrics`, `/healthz` and `/readyz` stop answering, while the scheduler keeps running |
 | `github auth mode` | INFO | `mode` (`app` or `token`), and `app_id` and `installation_id` for an App |
 | `github app configuration invalid` | ERROR | `error`, `hint`. The container stops |
