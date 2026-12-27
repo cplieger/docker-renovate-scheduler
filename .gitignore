@@ -9,6 +9,10 @@
 # Built binary
 /docker-renovate-scheduler
 
+# Go test binaries and profiles
+*.test
+*.out
+
 # Go workspace
 go.work
 go.work.sum
