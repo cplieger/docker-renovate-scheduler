@@ -1,5 +1,5 @@
 // The checks of tests/image-smoke.conf, and flags of tests/image-test.sh: node smoke-check.mjs
-//   pass <field=value,...> <name=result ...>, before <repository> <repository>, and
+//   pass <field=value,...> [<name=result> ...], before <repository> <repository>, and
 //     lines <repository> <fixed string> <count>, each < docker-logs
 //   scope <forge state dir> <uids.json> <UID range> <repository ...>
 //   targets <victim folder UID> <key file>, held <drs's state folder>, and alive <proc folder> <UID>
@@ -11,7 +11,9 @@ import { dirname } from 'node:path';
 
 const [mode, ...args] = process.argv.slice(2);
 const failures = [];
-const fail = (msg) => failures.push(msg);
+const fail = (msg) => {
+  failures.push(msg);
+};
 
 // The scheduler logs logfmt: key=value, a value bare or a quoted string with \" escapes.
 function logfmt(line) {
@@ -90,7 +92,7 @@ function done(ok) {
 
 // Each mode's fewest and most arguments, and its stdin: the scheduler's log, other text, or none.
 const modes = {
-  pass: [2, Infinity, 'log'],
+  pass: [1, Infinity, 'log'],
   before: [2, 2, 'log'],
   lines: [3, 3, 'log'],
   scope: [4, Infinity, 'none'],
@@ -181,14 +183,16 @@ if (mode === 'pass') {
   if (strays) {
     fail(`${strays} Renovate line(s), end or repository finished record(s) outside any run`);
   }
-  // The discovery run, then one run per repository, each naming it alone.
-  const named = runs.map((r) => r.repos);
-  if (named[0] !== '[]' || named.slice(1).join(' ') !== seen.map((n) => `[${n}]`).join(' ')) {
+  // The discovery run, which a scoped pass has none of, then one run per repository, each
+  // naming it alone.
+  const discovery = fields.split(',').includes('scope=scoped') ? [] : ['[]'];
+  const named = runs.map((r) => r.repos).join(' ');
+  if (named !== [...discovery, ...seen.map((n) => `[${n}]`)].join(' ')) {
     fail(
-      `want the discovery run, then one run per finished repository in that order, got ${named.join(' ')}`,
+      `want ${discovery.length ? 'the discovery run, then ' : ''}one run per finished repository in that order, got ${named || 'none'}`,
     );
   }
-  done(seen.join(' '));
+  done(seen.join(' ') || 'no repository');
 }
 
 if (mode === 'before') {
@@ -468,7 +472,6 @@ function keyFile(key) {
     fail(`want the key file as an absolute path of plain names in a folder below the root, got ${key}`);
     done();
   }
-  return key;
 }
 
 // The files drs keeps in /data/drs. held sees those of one external pass (the lock and UID
@@ -561,7 +564,7 @@ if (mode === 'alive') {
   }
   const left = [];
   for (const pid of pids) {
-    let status = '';
+    let status;
     try {
       status = readFileSync(`${proc}/${pid}/status`, 'utf8');
     } catch (e) {

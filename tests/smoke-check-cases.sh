@@ -65,6 +65,26 @@ p() { t "$1" "$2" "pass: $3" "$4" "${want[@]}"; }
   pr
 } >"$W/log"
 p 0 "smoke/a smoke/v" "the good log" "$W/log"
+# A scoped pass has no discovery run, and a full pass over an empty listing has no other.
+{
+  arun
+  afin
+  rec 'run finished' 'scope=scoped result=complete ok=1 repositories=1 complete=1'
+} >"$W/scoped"
+t 0 "smoke/a" "pass: a scoped pass" "$W/scoped" pass scope=scoped,result=complete smoke/a=complete
+nf=2 t 1 "scope=scoped not full" "pass: a scoped pass where a full one is wanted (so its discovery run is missing too)" "$W/scoped" pass scope=full,result=complete smoke/a=complete
+{
+  disc
+  cat "$W/scoped"
+} >"$W/scoped-disc"
+t 1 "want one run per finished repository in that order, got [] [smoke/a]" "pass: a scoped pass with a discovery run" "$W/scoped-disc" pass scope=scoped,result=complete smoke/a=complete
+{
+  disc
+  rec 'run finished' 'scope=full result=discovery_empty ok=1 repositories=0 complete=0'
+} >"$W/empty"
+t 0 "no repository" "pass: a pass over an empty listing" "$W/empty" pass scope=full,result=discovery_empty,ok=1
+rec 'run finished' 'scope=full result=discovery_empty ok=1 repositories=0 complete=0' >"$W/empty-nodisc"
+t 1 "want the discovery run, then one run per finished repository in that order, got none" "pass: an empty pass with no discovery run" "$W/empty-nodisc" pass scope=full,result=discovery_empty
 t 1 "tolerated=1 not 0" "pass: a wanted field differs (tolerated)" "$W/log" pass result=repository_error,ok=1,tolerated=0 smoke/a=complete smoke/v=repository_error
 t 1 "want one repository finished record for each of smoke/a smoke/v smoke/y, got smoke/a smoke/v" "pass: a wanted repository that never finished" "$W/log" pass result=repository_error smoke/a=complete smoke/v=repository_error smoke/y=complete
 {
@@ -222,7 +242,7 @@ t 1 "smoke/a's run was not finished by its own record before smoke/v's run start
 t 1 "smoke/a's run was not finished by its own record before smoke/v's run started" "before: the earlier run finished by another repository's record" "$W/fin-other" before smoke/a smoke/v
 t 1 "before takes 2 arguments, got 3" "before: an argument too many" "$W/log" before smoke/a smoke/v smoke/n
 t 1 "unknown mode nope" "a mode the checker does not have" "$W/log" nope
-t 1 "pass takes at least 2 arguments, got 1" "pass: no repository" "$W/log" pass result=complete
+t 1 "pass takes at least 1 arguments, got 0" "pass: no fields" "$W/log" pass
 t 1 "scope takes at least 4 arguments, got 3" "scope: no repository" /dev/null scope /x /x/uids.json 200000-200999
 
 # scope: the forge's request log of discovery, a and v; n's in the presets cases.
