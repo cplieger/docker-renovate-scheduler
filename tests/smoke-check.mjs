@@ -463,8 +463,10 @@ function environs({ branch, lines }) {
   if (!own.includes('HOME') || !own.includes('PATH')) {
     fail(`${branch}: the task's read of its own environ found no HOME and PATH, so the probe did not run`);
   }
-  if (own.includes('RENOVATE_TOKEN') || lines.includes('own environ holds the token')) {
-    fail(`${branch}: the task's own environ holds the run's token`);
+  // Renovate hands its token to git in the tools it starts, as GIT_CONFIG_*: that is this
+  // repository's own.
+  if (own.includes('RENOVATE_TOKEN')) {
+    fail(`${branch}: the task's own environ holds RENOVATE_TOKEN`);
   }
 }
 

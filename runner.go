@@ -223,10 +223,15 @@ func endLost(uid uint32) error {
 }
 
 // sweep runs sweepUID for uid and waits sweepTry for it at most. drs holds no
-// CAP_KILL, so it could not end one that hangs.
+// CAP_KILL, so it could not end one that hangs. It starts with the run's own
+// group, so a link the run left leads its emptying to nothing root's group
+// opens.
 func sweep(uid uint32) error {
 	cmd := exec.Command("/proc/self/exe", "sweep", strconv.FormatUint(uint64(uid), 10)) //nolint:gosec,noctx // drs itself with a number of its own; sweepTry bounds the wait
 	cmd.Dir, cmd.Env, cmd.Stderr = "/", workerEnv, os.Stderr
+	if os.Geteuid() == 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: uid, Groups: []uint32{}}}
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

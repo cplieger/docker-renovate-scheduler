@@ -12,7 +12,7 @@ The scheduler therefore starts one Renovate per repository. With a GitHub App, t
 
 - **A user of its own.** Each repository gets a user number from `RUN_UID_RANGE`, for good. Its Renovate and everything Renovate starts run as that user, with no group but its own and no capability.
 - **A folder of its own.** Clones, caches and the home folder of a repository lie in `/data/state/<number>`, which only that user can open.
-- **A token of its own.** In GitHub App mode each run gets a token for one repository. The scheduler withdraws it when the run ends. If that fails, the token ends by itself within the hour and the log says so.
+- **A token of its own.** In GitHub App mode each run gets a token for one repository. Renovate hands it to git in the tools it starts, so code in a repository can use that repository's own token while its run lasts, and no other. The scheduler withdraws it when the run ends. If that fails, the token ends by itself within the hour and the log says so.
 - **An end of its own.** When a run ends, the scheduler ends every process its user still has, also one that hid from its parent, and empties the run's scratch folder. If it cannot prove that the processes are gone, it stops the container instead of starting the next run.
 - **Settings of its own.** In GitHub App mode a run gets only the variables you list in `RUN_KEEP_ENV`. The scheduler's own settings never reach a run in either mode.
 
@@ -20,7 +20,7 @@ What the scheduler reads back, such as its records in `/data/drs` and the socket
 
 ## What is not kept apart
 
-- **With `RENOVATE_TOKEN` instead of a GitHub App**, every run holds the same token, so code of one repository can use it on every repository that token opens. The folders and users are still apart. Use a GitHub App on github.com, or a token that opens no more than it must.
+- **With `RENOVATE_TOKEN` instead of a GitHub App**, every run holds the same token, and the tools Renovate starts can read it. So code of one repository can use it on every repository that token opens. The folders and users are still apart. Use a GitHub App on github.com, or a token that opens no more than it must.
 - **What you hand to every run.** Every run can read `config.js` and each variable in `RUN_KEEP_ENV`. Keep `config.js` free of secrets and of the names of private repositories, and list a secret only when every repository may know it. The scheduler warns at start about a listed variable that holds a GitHub token.
 - **The network.** A run can reach whatever the container can reach. Give the container a Docker network of its own that leads to the internet and to nothing at home.
 - **A repository's own past.** The home folder and the caches of a repository stay for its next runs. If somebody pushed a hostile commit there, delete `/data/state/<number>` after you removed the commit. `/data/drs/uids.json` names the number.
@@ -43,7 +43,7 @@ If you think the key leaked, delete it on the App's settings page and create a n
 
 ## What the container is allowed to do
 
-The container runs as root with three capabilities, `SETUID`, `SETGID` and `CHOWN`. The scheduler needs them to start each run as another user and to hand it its folder. `compose.yaml` takes every other capability away, sets `no-new-privileges`, and makes the image read-only. The scheduler does not start Renovate when it cannot switch users.
+The container runs as root with three capabilities, `SETUID`, `SETGID` and `CHOWN`. The scheduler needs them to start each run as another user and to hand it its folder. `compose.yaml` takes every other capability away, sets `no-new-privileges`, and makes the image read-only. The scheduler does not start Renovate when it cannot switch users. Docker's `userns-remap` and rootless mode often map fewer user numbers than it needs, so run it under a plain Docker.
 
 The image removes the `docker` command-line tool from Renovate's base image, and Renovate's `binarySource=docker` mode is not supported.
 

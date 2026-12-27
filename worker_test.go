@@ -382,6 +382,40 @@ func TestRunRenovateOnce_EndsEveryProcessOfTheUID(t *testing.T) {
 	}
 }
 
+// TestSweep_ReachesNothingOfRootsGroup: a lost run that put a link to a folder
+// of root's group in the place of its scratch loses the link's target nothing.
+func TestSweep_ReachesNothingOfRootsGroup(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to make a folder of root's group")
+	}
+	const uid = 200779
+	old := workerEnv
+	t.Cleanup(func() { workerEnv = old })
+	root := workerRoot(t)
+	workerEnv = append(slices.Clip(workerEnv), "DRS_TEST_REAL_KILL=1")
+	if err := ensureRepoState(t.Context(), uid, uid, true); err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(root, "roots")
+	if err := errors.Join(os.Mkdir(theirs, 0o770), os.Chmod(theirs, 0o770)); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(theirs, "kept"))
+	scratch := filepath.Join(root, strconv.Itoa(uid), "run")
+	if err := os.RemoveAll(scratch); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Symlink(theirs, scratch), os.Lchown(scratch, uid, uid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sweep(uid); err != nil {
+		t.Errorf("sweep() = %v, want nil", err)
+	}
+	if _, err := os.Stat(filepath.Join(theirs, "kept")); err != nil {
+		t.Errorf("a file of root's group behind the link: %v, want it kept", err)
+	}
+}
+
 // TestSweepUID_TakesOneRepositoryUID: the subcommand refuses root and anything
 // that is no number.
 func TestSweepUID_TakesOneRepositoryUID(t *testing.T) {
