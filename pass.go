@@ -101,9 +101,6 @@ func (d *daemon) runPass(runCtx context.Context, shutdown <-chan struct{}, j *tr
 	} else {
 		p.runToken(ctx)
 	}
-	if len(j.Payload.Repos) == 0 {
-		d.unrun = p.unrun
-	}
 	if !p.finished {
 		p.conclude(ctx)
 	}
@@ -388,8 +385,16 @@ func (r repoRun) key() uidRow { return uidRow{ID: r.id, Name: r.e.name}.key() }
 func (p *pass) runRepositories(ctx context.Context, entries []repoEntry, ids map[string]int64) {
 	runs := p.ordered(ctx, p.resolve(entries, ids))
 	if first := p.d.unrun; len(p.j.Payload.Repos) == 0 && len(first) > 0 {
-		late := func(r repoRun) int { return boolDigit(p.contained[r.uid] || !slices.Contains(first, r.e.name)) }
-		slices.SortStableFunc(runs, func(a, b repoRun) int { return cmp.Compare(late(a), late(b)) })
+		place := func(r repoRun) int {
+			if i := slices.Index(first, r.e.name); i >= 0 && !p.contained[r.uid] {
+				return i
+			}
+			return len(first)
+		}
+		slices.SortStableFunc(runs, func(a, b repoRun) int { return cmp.Compare(place(a), place(b)) })
+	}
+	if len(p.j.Payload.Repos) == 0 {
+		defer func() { p.d.unrun = p.unrun }()
 	}
 	names := make([]string, 0, len(runs))
 	for _, r := range runs {
@@ -514,35 +519,61 @@ func repoNames(entries []repoEntry) []string {
 	return out
 }
 
+// setupError is why a repository did not get as far as its run, with the
+// line and the fix drs logs for it.
+type setupError struct {
+	err      error
+	msg, fix string
+}
+
+// setUp gives r its UID and its folder, and in App mode sees that its worker
+// cannot read the App's key.
+func (p *pass) setUp(ctx context.Context, r repoRun) (uid uint32, w worker, bad *setupError) {
+	if n := len(r.e.entry); n > maxEntryBytes {
+		return 0, w, &setupError{
+			fmt.Errorf("%d bytes, over %d", n, maxEntryBytes), "repository entry too long for one run",
+			"move the repository's own settings from its entry to its own config file",
+		}
+	}
+	if err := p.d.gate.do(ctx, func(ctx context.Context) error {
+		var err error
+		uid, err = p.d.uids.uidFor(ctx, r.id, r.e.name)
+		return err
+	}); err != nil {
+		return 0, w, &setupError{err, "repository UID refused", "give " + envRunUIDRange + " one UID for each repository drs has run"}
+	}
+	w = newWorker(uid)
+	if err := p.d.gate.do(ctx, func(ctx context.Context) error { return ensureRepoState(ctx, w.uid, w.gid, false) }); err != nil {
+		return uid, w, &setupError{
+			err, "repository state folder preflight failed",
+			"drs keeps each repository's state in a folder of its UID's under " + repoStateRoot,
+		}
+	}
+	if app := p.d.app; app != nil && !app.keyShared {
+		readable, err := workerCan(ctx, w, "read", app.keyFile)
+		if readable {
+			err = errKeyReadable
+		}
+		if err != nil {
+			return uid, w, &setupError{err, "repository not run: the github app key is not closed to it", keyFix}
+		}
+	}
+	return uid, w, nil
+}
+
 // runRepository runs r as its own UID, in App mode on a token for it alone;
 // left are the repositories from r on, which a stop names. It reports
 // whether the job goes on.
 func (p *pass) runRepository(ctx context.Context, r repoRun, left []string) bool {
 	started, e := time.Now(), r.e
-	notStarted := func(msg string, err error, fix string) bool {
+	uid, w, bad := p.setUp(ctx, r)
+	if bad != nil {
 		if p.stop(ctx, "repository setup", left) {
 			return false
 		}
-		slog.Error(msg, "trigger", p.j.Trigger, "repository", e.name, "error", err, "fix", fix)
+		slog.Error(bad.msg, "trigger", p.j.Trigger, "repository", e.name, "error", bad.err, "fix", bad.fix)
 		p.done(e.name, resultStartFailed, noExitCode, failureReason(runStartFailed, "", 0), time.Since(started))
 		return true
-	}
-	if len(e.entry) > maxEntryBytes {
-		return notStarted("repository entry too long for one run", fmt.Errorf("%d bytes, over %d", len(e.entry), maxEntryBytes),
-			"move the repository's own settings from its entry to its own config file")
-	}
-	var uid uint32
-	if err := p.d.gate.do(ctx, func(ctx context.Context) error {
-		var err error
-		uid, err = p.d.uids.uidFor(ctx, r.id, e.name)
-		return err
-	}); err != nil {
-		return notStarted("repository UID refused", err, "give "+envRunUIDRange+" one UID for each repository drs has run")
-	}
-	w := newWorker(uid)
-	if err := p.d.gate.do(ctx, func(ctx context.Context) error { return ensureRepoState(ctx, w.uid, w.gid, false) }); err != nil {
-		return notStarted("repository state folder preflight failed", err,
-			"drs keeps each repository's state in a folder of its UID's under "+repoStateRoot)
 	}
 	tok, ok := p.repoToken(ctx, r, left, started)
 	if !ok {
@@ -569,7 +600,9 @@ func (p *pass) runRepository(ctx context.Context, r repoRun, left []string) bool
 		return false
 	}
 	if res.outcome == runTimedOut && limit == envRunTimeout {
-		p.unrun = left
+		// Last of those left, so one that always needs more than its share does
+		// not keep the others waiting.
+		p.unrun = append(slices.Clone(left[1:]), left[0])
 	}
 	if res.outcome == runRepositoryError {
 		p.errored = append(p.errored, erroredRepo{name: e.name, res: res})

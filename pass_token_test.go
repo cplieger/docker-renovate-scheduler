@@ -254,12 +254,12 @@ func TestPass_BeginsWithWhatTheLastOneHadNoTimeFor(t *testing.T) {
 		if got := pass("o/b"); got != "o/b" {
 			t.Fatalf("the scoped pass ran %s, want o/b", got)
 		}
-		if got := pass(); got != "o/d o/e o/a o/b" {
-			t.Errorf("the second pass ran %s, want o/d and o/e first, then o/a o/b", got)
+		if got := pass(); got != "o/e o/d o/a o/b" {
+			t.Errorf("the second pass ran %s, want o/e, then o/d, which was cut, then o/a o/b", got)
 		}
 		took = time.Minute
-		if got := pass(); got != "o/b o/c o/a o/d o/e" {
-			t.Errorf("the third pass ran %s, want o/b, which was cut, and o/c first", got)
+		if got := pass(); got != "o/c o/b o/a o/d o/e" {
+			t.Errorf("the third pass ran %s, want o/c, then o/b, which was cut", got)
 		}
 		if got := pass(); got != "o/a o/b o/c o/d o/e" {
 			t.Errorf("after a pass that ended in time the next ran %s, want the usual order", got)

@@ -258,12 +258,12 @@ func lockHint(err error) string {
 // dated after the read, from a clock that ran ahead, says nothing about when
 // its run was, so it counts as none and the run is due.
 func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.Stamp) (last time.Time, boot runBoot, err error) {
-	var rec scheduler.RunRecord
-	var known bool
+	var rec, done scheduler.RunRecord
+	var known, doneKnown bool
 	var read time.Time
 	if err := gate.do(ctx, func(context.Context) error {
 		rec, known = stamp.Last()
-		boot.last, boot.known = completed.Last()
+		done, doneKnown = completed.Last()
 		read = time.Now()
 		return nil
 	}); err != nil {
@@ -272,8 +272,7 @@ func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.S
 	if known && rec.OK && !rec.Time.After(read) {
 		last = rec.Time
 	}
-	boot.known = boot.known && !boot.last.Time.After(read)
-	return last, boot, nil
+	return last, runBoot{last: done, known: doneKnown && !done.Time.After(read)}, nil
 }
 
 // run serves until ctx ends, its schedule counting from last.
@@ -732,7 +731,7 @@ func startSettings(ctx context.Context, app *appConfig, doors openDoors) (uidRan
 			"hint", "set RUN_UID_RANGE to UIDs no account of the image uses, such as the default "+defaultUIDRange)
 		return rng, err
 	}
-	return rng, checkKeyReach(ctx, app, rng, doors)
+	return rng, checkKeyReach(ctx, app, newWorker(rng.first), doors)
 }
 
 // checkRenovateEnv refuses Renovate's local platform in drs's environment

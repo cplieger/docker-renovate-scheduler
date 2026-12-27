@@ -71,6 +71,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | --- | --- | --- |
 | `container started` | INFO | `mode`, `interval`, `timeout`, `state_dir`, `socket`, `startup_run` |
 | `github app key refused` | ERROR | `path`, `hint`. Every run could read the App's private key. The container stops |
+| `repository not run: the github app key is not closed to it` | ERROR | `repository`, `error`, `fix`. That repository's user could read the key |
 | `every run can read the github app key` | WARN | `path`, `fix`. The same with `ALLOW_READABLE_APP_KEY=true` |
 | `data directory writable by others` | WARN | `path`, `hint`. Others can write to `/data` and so put a folder of their own in the place of the scheduler's |
 | `state directory reachable by others` | WARN | `path`, `reach`, `hint`. Others can open `/data/drs` |
@@ -103,7 +104,6 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `discovery uses this filter; each repository's run gets one that names it alone` | INFO | `trigger`, `setting` |
 | `drs replaces this setting on the pass's runs` | WARN | `trigger`, `setting`. See [Renovate's own settings](configuration.md#renovates-own-settings) |
 | `renovate pass ran out of time` | ERROR | `trigger`, `timeout`, `repos_left`, the repositories the next full run begins with |
-| `a run's scratch folder is not emptied; the repository's next run tries again` | WARN | `uid`, `error` |
 | `repository state removed` | INFO | `trigger`, `repository`, `uid`. The App is no longer installed on that repository, so its folder went |
 | `repositories whose last run was contained run last` | INFO | `trigger`, `repositories`, how many |
 | `cannot record the complete run; after a restart the last-success metric starts from the last record the volume kept` | WARN | `path`, `error` |

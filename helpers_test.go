@@ -56,8 +56,9 @@ func TestMain(m *testing.M) {
 		}
 		if os.Getenv("DRS_TEST_REAL_KILL") == "" {
 			signalWorkerProcesses = signalDescendants
+			becomeSweeper = func(int) error { return nil }
 		}
-		if stall, err := time.ParseDuration(os.Getenv("DRS_TEST_STALL")); err == nil {
+		if stall, err := time.ParseDuration(os.Getenv("DRS_TEST_STALL")); err == nil && os.Args[1] != "sweep" {
 			signal := signalWorkerProcesses
 			signalWorkerProcesses = func(sig syscall.Signal) error {
 				time.Sleep(stall)

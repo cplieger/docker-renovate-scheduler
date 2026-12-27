@@ -81,6 +81,7 @@ type appConfig struct {
 	key            *creds.AppKey
 	proxy          proxySetting // the proxy the token requests leave through; zero is a direct dial
 	keyFile        string       // where key was read, for checkKeyReach
+	keyShared      bool         // ALLOW_READABLE_APP_KEY let every run read keyFile
 	appID          int
 	installationID int64 // 0 resolves the App's single installation at first use
 }

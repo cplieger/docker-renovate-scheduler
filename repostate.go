@@ -16,13 +16,10 @@ import (
 	"syscall"
 )
 
-// scratchDir is a run's TMPDIR, emptied when the run is over.
-const scratchDir = "run"
-
 // repoStateDirs are the folders a repository's runs use inside its own: HOME,
 // RENOVATE_BASE_DIR, RENOVATE_CACHE_DIR and the scratch each run starts
 // afresh.
-var repoStateDirs = [...]string{"home", "base", "cache", scratchDir}
+var repoStateDirs = [...]string{"home", "base", "cache", "run"}
 
 // workerEnv is the whole environment of a process drs starts as a worker, so
 // nothing drs holds reaches it. A variable so a test can mark its own child.
@@ -207,20 +204,18 @@ func watchStopLine() {
 var stopLineWatched = func() {}
 
 // cleanOwnState is the clean subcommand, which drs runs as a worker UID to
-// empty that UID's own folder under repoStateRoot, or with the argument run
-// the scratch folder in it alone. It takes no other argument and refuses
-// UID 0, so it empties no other folder; only then does it watch its stop
-// line. It logs a failed step with its errno alone: the names in the
+// empty that UID's own folder under repoStateRoot. It takes no argument and
+// refuses UID 0, so it empties no other folder; only then does it watch its
+// stop line. It logs a failed step with its errno alone: the names in the
 // folder are the worker's.
 func cleanOwnState(args []string) int {
 	uid := os.Geteuid()
-	if uid == 0 || len(args) != 0 && !slices.Equal(args, []string{scratchDir}) {
-		slog.Error("clean takes no argument but run, and runs only as a repository UID")
+	if len(args) != 0 || uid == 0 {
+		slog.Error("clean takes no argument and runs only as a repository UID")
 		return workerRefused
 	}
 	watchStopLine()
-	dir := filepath.Join(repoStateRoot, strconv.Itoa(uid), filepath.Join(args...))
-	if err := emptyOwnState(dir, uid); err != nil {
+	if err := emptyOwnState(filepath.Join(repoStateRoot, strconv.Itoa(uid)), uid); err != nil {
 		slog.Error("cannot empty this repository UID's state folder", "error", err)
 		return 1
 	}
@@ -261,7 +256,7 @@ func failed(step string, err error) error {
 
 // emptyOwnState removes everything in dir, the folder of uid, the caller.
 func emptyOwnState(dir string, uid int) error {
-	fi, err := os.Lstat(dir) //nolint:gosec // this UID's own folder, or scratchDir in it
+	fi, err := os.Lstat(dir)
 	if err != nil {
 		return failed("look at the folder", err)
 	}
@@ -271,7 +266,7 @@ func emptyOwnState(dir string, uid int) error {
 	// Only drs adds or renames names in repoStateRoot, so dir is still the
 	// folder just checked. A top its runs locked must be opened up by path:
 	// os.OpenRoot needs to read it.
-	if err = os.Chmod(dir, 0o700); err != nil { //nolint:gosec // as above
+	if err = os.Chmod(dir, 0o700); err != nil {
 		return failed("open up the folder", err)
 	}
 	r, err := os.OpenRoot(dir)

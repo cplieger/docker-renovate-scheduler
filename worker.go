@@ -109,23 +109,63 @@ func runWorker(args []string) int {
 	if frames.err != nil {
 		return 1
 	}
+	emptyScratch(top)
 	return 0
 }
 
-// sweepOwn is the sweep subcommand, which drs runs as a worker UID when that
-// UID's worker ended without done: SIGKILL to every process of the UID. It
-// takes no argument and refuses UID 0.
-func sweepOwn(args []string) int {
-	if len(args) != 0 || os.Getuid() == 0 || os.Geteuid() == 0 {
-		slog.Error("sweep takes no argument and runs only as a repository UID")
+// scratchTime bounds the emptying of a run's scratch, well inside workerGrace.
+const scratchTime = 10 * time.Second
+
+// emptyScratch empties run/ in top once the run is over, so what the run left
+// there takes no room until the repository's next one. What it cannot remove
+// in scratchTime that one's worker removes (prepareRunFolder).
+func emptyScratch(top string) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if r, err := os.OpenRoot(filepath.Join(top, "run")); err == nil {
+			_ = emptyRoot(r)
+			_ = r.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(scratchTime):
+	}
+}
+
+// sweeperUID is a user number no process has: past every number loadUIDRange
+// takes (maxUIDBits), and no account's.
+const sweeperUID = 1 << maxUIDBits
+
+// becomeSweeper makes this process, root's, one that may signal uid's
+// processes while none of them may signal it: a signal's sender is judged by
+// its real and effective UID, its target by the real and saved one. A
+// variable so a test without root can sweep as itself.
+var becomeSweeper = func(uid int) error { return syscall.Setresuid(sweeperUID, uid, sweeperUID) }
+
+// sweepUID is the sweep subcommand, which drs runs as root when the worker of
+// args' one UID ended without done: SIGKILL to every process of that UID, and
+// then its scratch emptied, as that UID. It refuses UID 0.
+func sweepUID(args []string) int {
+	var uid uint64
+	err := errors.New("want one repository UID")
+	if len(args) == 1 {
+		uid, err = strconv.ParseUint(args[0], 10, maxUIDBits)
+	}
+	if err != nil || uid == 0 {
+		slog.Error("sweep takes one repository UID", "error", err)
 		return workerRefused
 	}
-	watchStopLine()
+	if err = becomeSweeper(int(uid)); err == nil {
+		err = signalWorkerProcesses(syscall.SIGKILL)
+	}
 	// ESRCH says there was none.
-	if err := signalWorkerProcesses(syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		slog.Error("sweep cannot end this repository UID's processes", "error", err)
+	if err != nil && !errors.Is(err, syscall.ESRCH) {
+		slog.Error("sweep cannot end a repository UID's processes", "uid", uid, "error", err)
 		return 1
 	}
+	emptyScratch(filepath.Join(repoStateRoot, args[0]))
 	return 0
 }
 

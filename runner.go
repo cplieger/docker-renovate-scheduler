@@ -151,8 +151,7 @@ type workerEnd struct {
 // Renovate's exit or of ctx's end. A worker that does not, which the run can
 // cause by killing it, is lost, and drs ends what is left itself (endLost). No
 // process of the UID may then be left (lingeringProcess); else the end's err
-// says why. The run's scratch is emptied last, so it takes no room until the
-// repository's next run.
+// says why.
 func superviseWorker(ctx context.Context, l *launch, argv []string, out io.Writer) workerEnd {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -188,7 +187,7 @@ func superviseWorker(ctx context.Context, l *launch, argv []string, out io.Write
 		err = fmt.Errorf("the worker ended without done (%s)", cmd.ProcessState)
 	}
 	if err != nil {
-		if endErr := endLost(l.cred.Uid, l.cred.Gid); endErr != nil {
+		if endErr := endLost(l.cred.Uid); endErr != nil {
 			return workerEnd{err: fmt.Errorf("%w: %w, after %w", errNotProvenGone, endErr, err)}
 		}
 		return workerEnd{lost: fmt.Errorf("the run's worker was lost, and drs ended what was left: %w", err)}
@@ -196,48 +195,48 @@ func superviseWorker(ctx context.Context, l *launch, argv []string, out io.Write
 	if pid, err := lingeringProcess(l.cred.Uid); err != nil || pid != 0 {
 		return workerEnd{err: fmt.Errorf("%w: process %d of UID %d is alive (%v)", errNotProvenGone, pid, l.cred.Uid, err)}
 	}
-	emptyScratch(l.cred.Uid, l.cred.Gid)
 	if got.exit == nil {
 		return workerEnd{startErr: errors.New("the worker did not start renovate; its own line says why")}
 	}
 	return workerEnd{exit: got.exit, report: got.report, timedOut: got.timedOut}
 }
 
-// endLost ends every process of uid from a child of its own (sweepOwn), again
-// and again for workerGrace at most, since what it ends can start others
-// meanwhile, and returns nil once none is left.
-func endLost(uid, gid uint32) error {
-	ctx, cancel := context.WithTimeout(context.Background(), workerGrace)
-	defer cancel()
+// sweepTry bounds one sweep: its kill and scratchTime.
+const sweepTry = scratchTime + 5*time.Second
+
+// endLost ends every process of uid (sweepUID), again for workerGrace at
+// most, since what a sweep ends can have started others meanwhile. It returns
+// nil once a sweep went through and /proc shows none.
+func endLost(uid uint32) error {
+	deadline := time.Now().Add(workerGrace)
 	for {
-		cmd, _, err := asWorker(ctx, uid, gid, "sweep")
-		if err == nil {
-			cmd.Stderr = os.Stderr
-			err = cmd.Run()
-		}
+		err := sweep(uid)
 		pid, findErr := lingeringProcess(uid)
 		switch {
-		case findErr == nil && pid == 0:
+		case err == nil && findErr == nil && pid == 0:
 			return nil
-		case ctx.Err() != nil:
-			return fmt.Errorf("process %d of UID %d is alive (%w)", pid, uid, cmp.Or(findErr, err, ctx.Err()))
+		case time.Now().After(deadline):
+			return fmt.Errorf("process %d of UID %d is alive (%w)", pid, uid, cmp.Or(err, findErr, context.DeadlineExceeded))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
 
-// emptyScratch empties the run/ folder of uid, whose processes are gone. What
-// it cannot remove the next run's worker tries again.
-func emptyScratch(uid, gid uint32) {
-	ctx, cancel := context.WithTimeout(context.Background(), workerGrace)
-	defer cancel()
-	cmd, _, err := asWorker(ctx, uid, gid, "clean", scratchDir)
-	if err == nil {
-		cmd.Stderr = os.Stderr
-		err = cmd.Run()
+// sweep runs sweepUID for uid and waits sweepTry for it at most. drs holds no
+// CAP_KILL, so it could not end one that hangs.
+func sweep(uid uint32) error {
+	cmd := exec.Command("/proc/self/exe", "sweep", strconv.FormatUint(uint64(uid), 10)) //nolint:gosec,noctx // drs itself with a number of its own; sweepTry bounds the wait
+	cmd.Dir, cmd.Env, cmd.Stderr = "/", workerEnv, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	if err != nil {
-		slog.Warn("a run's scratch folder is not emptied; the repository's next run tries again", "uid", uid, "error", err)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(sweepTry):
+		return context.DeadlineExceeded
 	}
 }
 
@@ -405,10 +404,11 @@ func findLingering(uid uint32) (int, error) {
 	return 0, nil
 }
 
-// liveOf reports whether status, a /proc/<pid>/status, is a process that is
-// not a zombie whose real, effective or saved UID is uid.
+// liveOf reports whether status, a /proc/<pid>/status, is a process whose
+// real, effective or saved UID is uid and that is no zombie. One whose first
+// thread has ended reads as a zombie while others run, so the threads count.
 func liveOf(status, uid string) bool {
-	owned, dead := false, false
+	owned, dead, threads := false, false, "1"
 	for line := range strings.Lines(status) {
 		key, value, _ := strings.Cut(line, ":")
 		fields := strings.Fields(value)
@@ -417,9 +417,11 @@ func liveOf(status, uid string) bool {
 			dead = fields[0] == "Z" || fields[0] == "X"
 		case key == "Uid" && len(fields) >= 3:
 			owned = slices.Contains(fields[:3], uid)
+		case key == "Threads" && len(fields) > 0:
+			threads = fields[0]
 		}
 	}
-	return owned && !dead
+	return owned && (!dead || threads != "0" && threads != "1")
 }
 
 // abortExitCode is how node's SIGABRT reaches the daemon: the entrypoint chain

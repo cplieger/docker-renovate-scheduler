@@ -489,6 +489,9 @@ func TestRunRenovateOnce_ARepositoryRunIsCompleteOnExitZero(t *testing.T) {
 // folder and start Renovate; drs reads a start failure, not a file before
 // any exit.
 func TestRunRenovateOnce_SendsNoListWhenRenovateDidNotRun(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to give one of the run's folders to another user")
+	}
 	own := testLaunch(t, launch{})
 	w := testOwnWorker()
 	l := discoveryStart(w, "", nil, nil, nil)
@@ -496,10 +499,7 @@ func TestRunRenovateOnce_SendsNoListWhenRenovateDidNotRun(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(w.path("run"), discoveredFile), []byte(`["a/b"]`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(w.path("cache")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(w.path("cache"), nil, 0o644); err != nil {
+	if err := os.Chown(w.path("cache"), 200778, 200778); err != nil {
 		t.Fatal(err)
 	}
 	if got := runRenovateOnce(t.Context(), time.Minute, "test", &l, func(*launch) []string { return []string{"/bin/sh", "-c", "exit 0"} }); got.outcome != runStartFailed {

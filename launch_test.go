@@ -562,12 +562,13 @@ func calledFunc(imports map[string]string, call *ast.CallExpr) (path, name strin
 
 // TestLaunch_OnlyWorkerStartBuildsOne: every start of Renovate goes through
 // workerStart, because no other function makes a launch; drs starts a
-// process only through asWorker, and the worker starts Renovate only in
-// superviseRun, from the run drs built from a launch.
+// process only through asWorker, or as itself to end a lost run (sweep), and
+// the worker starts Renovate only in superviseRun, from the run drs built
+// from a launch.
 func TestLaunch_OnlyWorkerStartBuildsOne(t *testing.T) {
 	fset, files := sourceFiles(t)
 	isLaunch := func(e ast.Expr) bool { id, ok := e.(*ast.Ident); return ok && id.Name == "launch" }
-	starters := []string{"asWorker", "superviseRun"}
+	starters := []string{"asWorker", "superviseRun", "sweep"}
 	starts := map[string][]string{"os/exec": {"Command", "CommandContext"}, "os": {"StartProcess"}, "syscall": {"ForkExec", "StartProcess", "Exec"}}
 	eachFunc(files, func(fn string, imports map[string]string, n ast.Node) {
 		made := false

@@ -37,7 +37,7 @@ The key opens every repository the App is installed on, and it does not expire. 
 sudo install -D -m 0400 -o 0 -g 0 downloaded-key.pem /etc/docker-renovate-scheduler/app.pem
 ```
 
-At start the scheduler tries to open the key file as the user of a run. If that works, it stops with `github app key refused` and names the file and the fix. A key that only root, or root and a group of yours, can read is fine. Docker Swarm and Kubernetes mount a secret readable for everybody unless you give it `mode: 0400`. Set `ALLOW_READABLE_APP_KEY=true` to start all the same. The scheduler then warns at each start and shows it on the metrics page.
+At start the scheduler tries to open the key file as the user of a run. If that works, it stops with `github app key refused` and names the file and the fix. Each repository's own user tries it again before its run, and a repository that could read the key does not run. A key that only root, or root and a group of yours, can read is fine. Docker Swarm and Kubernetes mount a secret readable for everybody unless you give it `mode: 0400`. Set `ALLOW_READABLE_APP_KEY=true` to start all the same. The scheduler then warns at each start and shows it on the metrics page.
 
 If you think the key leaked, delete it on the App's settings page and create a new one.
 

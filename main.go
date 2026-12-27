@@ -41,7 +41,7 @@ func main() {
 	case "can":
 		os.Exit(canUse(os.Args[2:]))
 	case "sweep":
-		os.Exit(sweepOwn(os.Args[2:]))
+		os.Exit(sweepUID(os.Args[2:]))
 	case "worker":
 		os.Exit(runWorker(os.Args[2:]))
 	default:

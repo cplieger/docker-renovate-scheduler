@@ -131,7 +131,8 @@ func fakeApp(t *testing.T, installationID int64) *appConfig {
 	if err != nil {
 		t.Fatalf("NewAppKey: %v", err)
 	}
-	return &appConfig{key: key, appID: appID, installationID: installationID}
+	// keyShared: there is no key file for a run to try.
+	return &appConfig{key: key, appID: appID, installationID: installationID, keyShared: true}
 }
 
 // fakeGitHub returns a run's App source for app, built as production builds

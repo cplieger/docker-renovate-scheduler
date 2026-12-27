@@ -190,6 +190,8 @@ func TestLiveOf(t *testing.T) {
 		{status("D (disk sleep)", "0\t200001\t0\t0"), true},
 		{status("Z (zombie)", "200001\t200001\t200001\t200001"), false},
 		{status("X (dead)", "200001\t200001\t200001\t200001"), false},
+		{status("Z (zombie)", "200001\t200001\t200001\t200001") + "Threads:\t1\n", false},
+		{status("Z (zombie)", "200001\t200001\t200001\t200001") + "Threads:\t3\n", true},
 		{status("S (sleeping)", "0\t0\t0\t200001"), false},
 		{status("S (sleeping)", "2000010\t2000010\t2000010\t2000010"), false},
 	} {
@@ -229,7 +231,8 @@ func TestFindLingering(t *testing.T) {
 }
 
 // TestPrepareRunFolder: each level is made or kept private, its content
-// kept, and run/ emptied; a level that is no folder of the UID's is refused.
+// kept, and run/ emptied; a link or file an earlier run put in a level's place
+// is replaced, and what the link names is left alone.
 func TestPrepareRunFolder(t *testing.T) {
 	uid := os.Geteuid()
 	top := filepath.Join(t.TempDir(), "w")
@@ -269,8 +272,14 @@ func TestPrepareRunFolder(t *testing.T) {
 		if err := plant(filepath.Join(top, "cache")); err != nil {
 			t.Fatal(err)
 		}
-		if err := prepareRunFolder(top, uid); err == nil || !strings.Contains(err.Error(), "cache") {
-			t.Errorf("prepareRunFolder() with %s for cache = %v, want a refusal naming it", name, err)
+		if err := prepareRunFolder(top, uid); err != nil {
+			t.Errorf("prepareRunFolder() with %s for cache = %v, want it replaced", name, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(top, "cache")); err != nil || !fi.IsDir() {
+			t.Errorf("cache after %s = %v, %v; want a folder", name, fi, err)
+		}
+		if _, err := os.Stat(filepath.Join(top, "home/kept")); err != nil {
+			t.Errorf("home's file after %s for cache: %v, want it kept", name, err)
 		}
 	}
 	if err := prepareRunFolder(filepath.Join(t.TempDir(), "missing"), uid); err == nil {
@@ -340,6 +349,8 @@ func TestRunRenovateOnce_EndsEveryProcessOfTheUID(t *testing.T) {
 	}{
 		{"by its worker", `(sleep 30 &) ; setsid sleep 30 & exit 0`, runComplete},
 		{"after it killed its worker", `(sleep 30 &) ; setsid sleep 30 & kill -9 "$PPID"; sleep 30`, runFailed},
+		{"while it stops all it can reach", `kill -9 "$PPID"; while :; do kill -STOP -1; sleep 0.01; done`, runFailed},
+		{"while it forks away", `kill -9 "$PPID"; f() { kill -9 -1 2>/dev/null; f & exit; }; f`, runFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outsider := exec.Command("sleep", "30")
@@ -360,32 +371,23 @@ func TestRunRenovateOnce_EndsEveryProcessOfTheUID(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Error("a process of the worker's UID outside its run outlived the run")
 			}
-			if pid, err := findLingering(uid); err != nil || pid != 0 {
-				t.Errorf("process %d of UID %d is alive after the run (%v)", pid, uid, err)
+			// A process that forks and ends without pause is seen only by some looks.
+			for range 50 {
+				if pid, err := findLingering(uid); err != nil || pid != 0 {
+					t.Fatalf("process %d of UID %d is alive after the run (%v)", pid, uid, err)
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 		})
 	}
 }
 
-// TestSweepOwn_RefusesAnArgumentAndRoot: the subcommand ends only its own
-// UID's processes, never root's.
-func TestSweepOwn_RefusesAnArgumentAndRoot(t *testing.T) {
-	uid, gid := testWorker(t)
-	code := func(uid, gid uint32, args ...string) int {
-		t.Helper()
-		cmd, _, err := asWorker(t.Context(), uid, gid, append([]string{"sweep"}, args...)...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = cmd.Run()
-		return cmd.ProcessState.ExitCode()
-	}
-	if got := code(uid, gid, "200778"); got != workerRefused {
-		t.Errorf("sweep with an argument exits %d, want %d", got, workerRefused)
-	}
-	if os.Geteuid() == 0 {
-		if got := code(0, 0); got != workerRefused {
-			t.Errorf("sweep as root exits %d, want %d", got, workerRefused)
+// TestSweepUID_TakesOneRepositoryUID: the subcommand refuses root and anything
+// that is no number.
+func TestSweepUID_TakesOneRepositoryUID(t *testing.T) {
+	for _, args := range [][]string{nil, {"0"}, {"200001", "200002"}, {"-1"}, {"4294967295"}, {"root"}} {
+		if got := sweepUID(args); got != workerRefused {
+			t.Errorf("sweepUID(%q) = %d, want %d", args, got, workerRefused)
 		}
 	}
 }

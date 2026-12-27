@@ -595,7 +595,13 @@ r 1 "renovate/go: the task's read of its own environ found no HOME and PATH" "th
   section renovate/go 'dumb-init EACCES' 'own environ: HOME PATH RENOVATE_TOKEN ' go -
   section renovate/npm 'dumb-init EACCES' "$own" - lock
 } >"$W/rep-token"
-r 1 "renovate/go: the task's own environ holds RENOVATE_TOKEN" "the run's token in the task's own environ" "$W/rep-token"
+r 1 "renovate/go: the task's own environ holds the run's token" "the run's token in the task's own environ" "$W/rep-token"
+{
+  section renovate/go 'dumb-init EACCES' "$own" go -
+  echo 'own environ holds the token'
+  section renovate/npm 'dumb-init EACCES' "$own" - lock
+} >"$W/rep-value"
+nf=2 r 1 "renovate/go: the task's own environ holds the run's token" "the run's token under another name" "$W/rep-value"
 {
   section renovate/go 'dumb-init EACCES' "$own" go -
   section renovate/npm 'dumb-init EACCES' 'own environ: HOME TMPDIR ' - lock

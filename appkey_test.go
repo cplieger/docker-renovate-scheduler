@@ -16,9 +16,6 @@ import (
 	"github.com/cplieger/go/slogx/capture"
 )
 
-// testRange is a RUN_UID_RANGE whose first UID tries the key.
-var testRange = uidRange{200001, 200009}
-
 // TestCheckKeyReach_AsARunSeesTheKey: drs starts only when a run's UID cannot
 // open the App key, whatever keeps it out, and with ALLOW_READABLE_APP_KEY it
 // starts with a warning. Only root can become that UID, so CI runs this in the
@@ -59,7 +56,7 @@ func TestCheckKeyReach_AsARunSeesTheKey(t *testing.T) {
 			t.Setenv(envAllowReadableKey, tc.allow)
 			rec := capture.Default(t)
 			doors := openDoors{}
-			err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, testRange, doors)
+			err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, worker{200001, 200001}, doors)
 			if got := len(doors[health.DataReachWide().Name]) == 1; got != tc.warned {
 				t.Errorf("open doors = %v, want the key: %t", doors, tc.warned)
 			}
@@ -87,26 +84,48 @@ func TestCheckKeyReach_AsARunSeesTheKey(t *testing.T) {
 	}
 }
 
-// TestCheckKeyReach_RefusesAKeyARunOwns: a key that belongs to the group of
-// one run is refused, though the discovery run's own try cannot open it.
-func TestCheckKeyReach_RefusesAKeyARunOwns(t *testing.T) {
+// TestAppPass_ARunThatCanReadTheKeyDoesNotStart: a key only one repository's
+// number may read passes the start's try, and that repository alone does not
+// run, before a token is asked for.
+func TestAppPass_ARunThatCanReadTheKeyDoesNotStart(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give the key to another group")
 	}
+	useRoots(t)
 	key := filepath.Join(workerRoot(t), "app.pem")
 	mustWrite(t, key)
-	if err := errors.Join(os.Chown(key, 0, int(testRange.last)), os.Chmod(key, 0o440)); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(envAllowReadableKey, "")
-	if err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, testRange, openDoors{}); !errors.Is(err, errKeyReadable) {
-		t.Errorf("checkKeyReach() of a key of group %d = %v, want a refusal", testRange.last, err)
-	}
-	if err := os.Chown(key, 0, int(testRange.last)+1); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, testRange, openDoors{}); err != nil {
-		t.Errorf("checkKeyReach() of a key of a group no run has = %v, want nil", err)
+	old := newWorker
+	t.Cleanup(func() { newWorker = old })
+	newWorker = func(uid uint32) worker { return worker{uid, uid} }
+	f := newStopFake(t, func(l *launch) runResult {
+		if got, ok := discoveryList(l); ok {
+			return got
+		}
+		return runResult{outcome: runComplete}
+	}, nil)
+	f.d.discovery = worker{200000, 200000}
+	f.d.app.keyFile, f.d.app.keyShared = key, false
+	for _, tc := range []struct {
+		name  string
+		group int
+		want  string
+	}{
+		{"its group", 200001, resultStartFailed},
+		{"another's group", 200002, resultComplete},
+	} {
+		if err := errors.Join(os.Chown(key, 0, tc.group), os.Chmod(key, 0o440)); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkKeyReach(t.Context(), f.d.app, f.d.discovery, openDoors{}); err != nil {
+			t.Fatalf("checkKeyReach() of a key of group %d = %v, want nil", tc.group, err)
+		}
+		rec := capture.Default(t)
+		j := newJob("interval", nil, nil)
+		f.d.execute(t.Context(), t.Context().Done(), j)
+		<-j.Result()
+		if got := requireRecordAttr(t, requireSingle(t, rec, slog.LevelInfo, repositoryFinishedMsg), keyResult).String(); got != tc.want {
+			t.Errorf("a repository whose key belongs to %s finished %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -114,19 +133,19 @@ func TestCheckKeyReach_RefusesAKeyARunOwns(t *testing.T) {
 // stops the start, whatever the setting says; token mode asks none.
 func TestCheckKeyReach_RefusesWhatItCannotTell(t *testing.T) {
 	app := &appConfig{keyFile: "/nonexistent/app.pem"}
-	if err := checkKeyReach(t.Context(), nil, testRange, openDoors{}); err != nil {
+	if err := checkKeyReach(t.Context(), nil, worker{200001, 200001}, openDoors{}); err != nil {
 		t.Errorf("checkKeyReach() in token mode = %v, want nil", err)
 	}
 	t.Setenv(envAllowReadableKey, "true")
 	workerRoot(t)
 	workerEnv = append(slices.Clip(workerEnv), "DRS_TEST_HANG=1")
-	uid, _ := testWorker(t)
+	uid, gid := testWorker(t)
 	if int(uid) == os.Geteuid() {
 		uid++ // a UID this user may not become
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := checkKeyReach(ctx, app, uidRange{uid, uid + 9}, openDoors{}); err == nil {
+	if err := checkKeyReach(ctx, app, worker{uid, gid}, openDoors{}); err == nil {
 		t.Error("checkKeyReach() with a child that never answers = nil, want an error")
 	}
 }

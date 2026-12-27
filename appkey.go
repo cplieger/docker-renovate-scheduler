@@ -30,19 +30,16 @@ const (
 var errKeyReadable = errors.New("the code a run starts can read the GitHub App's private key, which opens every repository of the installation")
 
 // checkKeyReach refuses app's key file when a run could open it, or warns
-// about it where ALLOW_READABLE_APP_KEY is true. A run has no user or group
-// but its own number of rng, so one try as the discovery run's worker answers
-// for all of them, whatever grants the access: a mode, an access-control
-// list, or a folder above it. The one grant it cannot see is a key that
-// belongs to a number of rng, which is refused as it stands.
-func checkKeyReach(ctx context.Context, app *appConfig, rng uidRange, doors openDoors) error {
+// about it where ALLOW_READABLE_APP_KEY is true. w, the discovery run's
+// worker, tries it, so whatever grants the access counts: a mode, an
+// access-control list, or a folder above it. Each repository's own worker
+// tries it again before its run (runRepository), for a grant to its number
+// alone and one made since.
+func checkKeyReach(ctx context.Context, app *appConfig, w worker, doors openDoors) error {
 	if app == nil {
 		return nil
 	}
-	readable, err := workerCan(ctx, newWorker(rng.first), "read", app.keyFile)
-	if err == nil && !readable {
-		readable, err = heldBy(app.keyFile, rng)
-	}
+	readable, err := workerCan(ctx, w, "read", app.keyFile)
 	switch {
 	case err != nil:
 		slog.Error("github app key not checked", "path", app.keyFile, "error", err,
@@ -53,21 +50,12 @@ func checkKeyReach(ctx context.Context, app *appConfig, rng uidRange, doors open
 	case envx.Bool(envx.K(envAllowReadableKey), false):
 		slog.Warn("every run can read the github app key", "path", app.keyFile, "setting", envAllowReadableKey, "fix", keyFix)
 		doors.add(health.DataReachWide().Name, idAppKey)
+		app.keyShared = true
 		return nil
 	}
 	slog.Error("github app key refused", "path", app.keyFile, "error", errKeyReadable,
 		"hint", keyFix+"; "+envAllowReadableKey+"=true starts drs all the same, with a warning")
 	return errKeyReadable
-}
-
-// heldBy reports whether path belongs to a user or group of rng.
-func heldBy(path string, rng uidRange) (bool, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return false, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && (rng.holds(int64(st.Uid)) || rng.holds(int64(st.Gid))), nil
 }
 
 // workerCan reports whether w can do what ("read" a file, "write" into a
