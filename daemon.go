@@ -99,10 +99,7 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 		return daemonStopped(err)
 	}
 
-	rng, err := startSettings()
-	if err == nil {
-		err = checkKeyReach(ctx, app, newWorker(rng.first))
-	}
+	rng, err := startSettings(ctx, app)
 	if err != nil {
 		return daemonStopped(err)
 	}
@@ -724,8 +721,9 @@ const (
 )
 
 // startSettings checks drs's environment for Renovate (checkRenovateEnv),
-// then reads RUN_UID_RANGE; it logs a refusal with its hint.
-func startSettings() (uidRange, error) {
+// then reads RUN_UID_RANGE, whose first UID tries app's key (checkKeyReach);
+// it logs a refusal with its hint.
+func startSettings(ctx context.Context, app *appConfig) (uidRange, error) {
 	if err := checkRenovateEnv(); err != nil {
 		return uidRange{}, err
 	}
@@ -733,8 +731,9 @@ func startSettings() (uidRange, error) {
 	if err != nil {
 		slog.Error("RUN_UID_RANGE refused", "error", err,
 			"hint", "set RUN_UID_RANGE to UIDs no account of the image uses, such as the default "+defaultUIDRange)
+		return rng, err
 	}
-	return rng, err
+	return rng, checkKeyReach(ctx, app, newWorker(rng.first))
 }
 
 // checkRenovateEnv refuses Renovate's local platform in drs's environment
