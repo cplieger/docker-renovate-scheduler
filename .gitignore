@@ -12,6 +12,7 @@
 # Go test binaries and profiles
 *.test
 *.out
+*.prof
 
 # Go workspace
 go.work
