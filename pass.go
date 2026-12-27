@@ -112,18 +112,19 @@ func (d *daemon) runPass(runCtx context.Context, shutdown <-chan struct{}, j *tr
 
 // replacedSettings are settings drs sets on every run of a pass, beating the
 // operator's: Renovate's config-file deletes, off (every run reads the files).
-// A full pass also sets autodiscoverFilter on each run discovery listed.
 var replacedSettings = [...]string{"RENOVATE_DELETE_CONFIG_FILE", "RENOVATE_DELETE_ADDITIONAL_CONFIG_FILE"}
 
-// logReplaced warns once per pass for each setting drs replaces that the
-// pass's runs would otherwise get from drs's or the trigger's environment.
+// logReplaced names once per pass each setting drs replaces that the pass's
+// runs would otherwise get from drs's or the trigger's environment: a warning
+// for replacedSettings, and for a full pass's autodiscoverFilter, which
+// discovery obeys, a line that says where it holds.
 func (p *pass) logReplaced() {
 	env := runEnv(os.Environ(), p.j.Payload.Env, p.d.keepEnv, p.d.app != nil)
-	names := replacedSettings[:]
-	if len(p.j.Payload.Repos) == 0 {
-		names = append(slices.Clip(names), envAutodiscoverFilter)
+	if len(p.j.Payload.Repos) == 0 && setsKey(env, envAutodiscoverFilter) {
+		slog.Info("discovery uses this filter; each repository's run gets one that names it alone",
+			"trigger", p.j.Trigger, "setting", envAutodiscoverFilter)
 	}
-	for _, name := range names {
+	for _, name := range replacedSettings {
 		if setsKey(env, name) {
 			slog.Warn("drs replaces this setting on the pass's runs", "trigger", p.j.Trigger, "setting", name)
 		}

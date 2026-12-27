@@ -217,17 +217,17 @@ func TestTokenPass_KeepsTheStateOfARepositoryDiscoveryNoLongerLists(t *testing.T
 }
 
 // TestPass_NamesEachSettingItReplacesOncePerPass: a pass warns once for each
-// setting drs replaces on its runs that the runs' environment sets: the
-// config-file deletes on every pass, the autodiscoverFilter on a full pass,
-// where the discovered runs get their own.
+// setting drs replaces on its runs that the runs' environment sets, the
+// config-file deletes, and a full pass, whose discovery obeys the
+// autodiscoverFilter, says so once without a warning.
 func TestPass_NamesEachSettingItReplacesOncePerPass(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		repos []string
-		want  []string
+		name    string
+		repos   []string
+		filters int
 	}{
-		{"a full pass", nil, []string{"RENOVATE_DELETE_CONFIG_FILE", "RENOVATE_DELETE_ADDITIONAL_CONFIG_FILE", envAutodiscoverFilter}},
-		{"a scoped pass", []string{"a/b", "c/d"}, []string{"RENOVATE_DELETE_CONFIG_FILE", "RENOVATE_DELETE_ADDITIONAL_CONFIG_FILE"}},
+		{"a full pass", nil, 1},
+		{"a scoped pass", []string{"a/b", "c/d"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useRoots(t)
@@ -245,8 +245,11 @@ func TestPass_NamesEachSettingItReplacesOncePerPass(t *testing.T) {
 					got = append(got, requireRecordAttr(t, r, "setting").String())
 				}
 			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("replaced-setting warnings = %q, want %q, once each", got, tc.want)
+			if want := []string{"RENOVATE_DELETE_CONFIG_FILE", "RENOVATE_DELETE_ADDITIONAL_CONFIG_FILE"}; !slices.Equal(got, want) {
+				t.Errorf("replaced-setting warnings = %q, want %q, once each", got, want)
+			}
+			if n := rec.CountLevel(slog.LevelInfo, "discovery uses this filter; each repository's run gets one that names it alone"); n != tc.filters {
+				t.Errorf("lines on the discovery filter = %d, want %d", n, tc.filters)
 			}
 		})
 	}
