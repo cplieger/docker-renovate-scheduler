@@ -7,17 +7,17 @@ This page covers the scheduler's settings in full and GitHub App authentication.
 The scheduler reads these environment variables at start and never hands them to Renovate. The three `GITHUB_APP_*` settings are in [GitHub App authentication](#github-app-authentication).
 
 - `RUN_INTERVAL`, default `6h`, is the time between runs as a Go duration, such as `6h`, `1h` or `30m`. `off`, `disabled` and `0` turn the built-in schedule off, and runs then start only when your own scheduler asks. An unset, negative or unreadable value means `6h`, and a value under `1s` means `1s`.
-- `RUN_TIMEOUT`, default `1h`, is the longest one run over all its repositories may take, as a Go duration. Each repository may take 15 minutes of it. What is left when the time is up waits for the next run, and the run counts as failed. A zero or negative value means `1h`. A first run over many repositories takes longer than the later ones, so raise it when the log says `renovate pass ran out of time`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
+- `RUN_TIMEOUT`, default `1h`, is the longest one run over all its repositories may take, as a Go duration. Each repository may take 15 minutes of it. What is left when the time is up does not run, and the run counts as failed. The next run begins at the first repository again, so with a time that is always too short the last ones never get their turn. A zero or negative value means `1h`. A first run over many repositories takes longer than the later ones, so raise it when the log says `renovate pass ran out of time`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
 - `LOG_LEVEL`, default `info`, is read by the scheduler. Renovate reads it too, in GitHub App mode only when `RUN_KEEP_ENV` lists it. Both honor `debug`, `info`, `warn` and `error`. Renovate also accepts `trace` and `fatal`, and the scheduler then logs that it does not recognize the value and uses `info` for its own lines. Any other value, including `warning` and forms such as `warn+1`, stops Renovate from starting. With the built-in schedule the container then never turns healthy. The log alert rules in `alerts/logql.yaml` read an `info` record, so they stop at `warn` or `error`.
 - `METRICS_LISTEN_ADDR`, unset by default, is the address of an optional Prometheus metrics page, as [The metrics page](#the-metrics-page) explains.
 - `ALLOWED_HOSTS`, unset by default, is the comma-separated `Host` names or IP addresses that page answers, as [The metrics page](#the-metrics-page) explains.
 - `RUN_KEEP_ENV`, unset by default, is the comma-separated names of the variables that every run gets in GitHub App mode. [What a run gets](#what-a-run-gets) explains it.
-- `RUN_UID_RANGE`, default `200000-200999`, is the range of user numbers the runs use. The first is for listing your repositories, and each repository gets one of the others. Choose a wider range when you have more than 999 repositories. The scheduler stops at start when the range holds 0, a number above 2147483647, or a user or group of the image.
+- `RUN_UID_RANGE`, default `200000-200999`, is the range of user numbers the runs use. The first is for listing your repositories, and each repository gets one of the others. A number is never used again, also when its repository is gone. When the numbers run out, raise the end of the range and keep its start. The scheduler stops at start when the range holds 0, a number above 2147483647, or a user or group of the image.
 - `ALLOW_READABLE_APP_KEY`, default `false`, lets the scheduler start although every run can read the App's private key. [Security](hardening.md#the-github-apps-private-key) says why it refuses otherwise.
 
 ## The metrics page
 
-Set `METRICS_LISTEN_ADDR` to an address the container can listen on, such as `:9470`, and publish that port to reach it from another host. The address then serves `GET /metrics`, the page `alerts/promql.yaml` reads, `GET /healthz`, the same verdict as the healthcheck, and `GET /readyz`, which answers 200 once the container has started and 503 from the start of a shutdown. Unset or empty, the image opens no port. Spaces and invisible characters around the value are ignored.
+Set `METRICS_LISTEN_ADDR` to an address the container can listen on, such as `:9470`. Reach it over a private Docker network, or publish the port on a private address only, because the page has no login. The address then serves `GET /metrics`, the page `alerts/promql.yaml` reads, `GET /healthz`, the same verdict as the healthcheck, and `GET /readyz`, which answers 200 once the container has started and 503 from the start of a shutdown. Unset or empty, the image opens no port. Spaces and invisible characters around the value are ignored.
 
 The page answers a request only when its `Host` is listed in `ALLOWED_HOSTS`, or when the request is made inside the container. There, a loopback name or address (`localhost`, any `127.0.0.0/8` address or `::1`), or the container's own address, passes unlisted. List every name or address your scraper and prober put in the URL, such as `renovate` for `http://renovate:9470/metrics`. A port after the name needs no entry of its own. Any other `Host` gets `403` with the code `host_not_allowed`. An entry that is not a bare host name or IP address with an optional port, such as one with a scheme, path or CIDR prefix, is dropped and never stops the container. One warning at start names `ALLOWED_HOSTS` and the entry's position, counting from 1.
 
@@ -29,7 +29,7 @@ Renovate reads its configuration from its own `RENOVATE_*` variables and from a 
 
 Renovate needs either autodiscovery or a list of repositories, `autodiscover: true` or `repositories: [...]`. `repositoryCache: 'enabled'` and the volume on `/data` let later runs fetch each repository instead of cloning it. The image sets git's `fetch.followRemoteHEAD` to `always`, so a fetch picks up a repository whose default branch changed.
 
-Keep secrets out of `config.js`, because every run reads it. [What a run gets](#what-a-run-gets) shows where they go.
+Keep secrets out of `config.js`, because every run reads it. That includes the names of private repositories, which a fixed `repositories` list gives away. Leave the choice of repositories to the App's installation and use `autodiscover`. [What a run gets](#what-a-run-gets) shows where a secret goes.
 
 Because each repository has a Renovate of its own, some of Renovate's settings work differently here:
 
@@ -43,7 +43,7 @@ Because each repository has a Renovate of its own, some of Renovate's settings w
 | `writeDiscoveredRepos` | set by the scheduler |
 | `deleteConfigFile`, `deleteAdditionalConfigFile` | always off, because every run reads the files |
 | `reportType` with a fixed file or address | each repository writes its report there, so the last one stays |
-| `platform: local` | refused at start. It works on the current folder and knows no list of repositories |
+| `platform: local` | not supported, because it works on the current folder and knows no list of repositories. `RENOVATE_PLATFORM=local` stops the container at start |
 | `logLevelRemap` | do not lower `fatal`. A run that stops before its repository would then count as complete |
 
 A repository that is deleted or renamed after the list was made ends in one harmless repository error.
@@ -131,22 +131,22 @@ A suspension lifted on GitHub is picked up by the first run after the wait, with
 
 The token requests go through the proxy in `https_proxy` (or `HTTPS_PROXY`), unless `no_proxy` (or `NO_PROXY`) exempts `api.github.com`, by that name, by `github.com` or with `*`. When both spellings of `HTTPS_PROXY` or `NO_PROXY` are set, they must hold the same value, because Renovate reads the upper-case one and the scheduler reads the lower-case one. An empty lower-case one counts as unset. Two that differ, an empty upper-case one included, stop the container at start with `github app configuration invalid` and an error naming both variables, never their values. `http_proxy` (or `HTTP_PROXY`) is checked at start but not used, because every token request is HTTPS. The proxy may sit on a private address. A proxy URL may carry a user and password, which no log line or error quotes.
 
-A proxy with no port is reached on its scheme's default: 80 for `http`, 443 for `https`, 1080 for `socks5`. A `socks5h://` proxy in `HTTPS_PROXY` or `https_proxy` stops the container at start with an error naming the variable, since forgeapi and the fleet refuse that scheme: use `socks5://`. A proxy value must be a full `http://`, `https://` or `socks5://` URL (`http_proxy` also takes `socks5h://`) with a host, a port from 1 to 65535 or none, and nothing after it but an optional `/`. Any other value, a bare `host:port` included, stops the container at start with `github app configuration invalid` and an error naming the variable and the rule it breaks, such as `no_scheme`, never the value. Renovate reads the same variables for its own requests.
+A proxy with no port is reached on its scheme's default: 80 for `http`, 443 for `https`, 1080 for `socks5`. A `socks5h://` proxy in `HTTPS_PROXY` or `https_proxy` stops the container at start with an error naming the variable, since forgeapi and the fleet refuse that scheme: use `socks5://`. A proxy value must be a full `http://`, `https://` or `socks5://` URL (`http_proxy` also takes `socks5h://`) with a host, a port from 1 to 65535 or none, and nothing after it but an optional `/`. Any other value, a bare `host:port` included, stops the container at start with `github app configuration invalid` and an error naming the variable and the rule it breaks, such as `no_scheme`, never the value. Renovate needs the same variables for its own requests, so list `HTTPS_PROXY` and `NO_PROXY` in `RUN_KEEP_ENV`. Every repository's code can then read a login in the proxy's address.
 
 The settings are checked at start. The container stops with `github app configuration invalid` when the key file is missing or unreadable, when it is not a regular file (a named pipe or a directory, say), when it is larger than 64 KiB, when it holds no RSA private key of at least 2048 bits, or when only one of the two required settings is set. It also stops when `GITHUB_APP_PRIVATE_KEY_FILE` holds the key itself instead of a path, or a path that is blank, relative or not clean (with a `..` component, a doubled `/` or a trailing `/`).
 
 These errors never quote a setting's value or the key file's content, in case a token or the key ended up in the wrong place. The `github auth mode` line at start says which mode is in use and does not name the key file. Leave all three settings unset to keep `RENOVATE_TOKEN`.
 
-Give the App these repository permissions, read and write unless noted:
+Give the App all of these repository permissions, read and write unless noted. The scheduler asks for exactly these, and GitHub refuses the token when one is missing:
 
-- Contents, Pull requests, Checks and Commit statuses.
+- Contents, Pull requests, Checks, Commit statuses and Merge queues.
 - Issues, for the Dependency Dashboard.
 - Workflows, to update GitHub Actions files.
 - Dependabot alerts, read-only, for vulnerability alerts.
 - Administration, read-only, so Renovate can read repository settings such as the allowed merge methods.
 - Metadata, read-only.
 
-The App needs no webhook. Renovate's [GitHub App guide](https://docs.renovatebot.com/modules/platform/github/#running-as-a-github-app) lists the optional extras. With an App token, Renovate's pull requests and commits come from the App's bot account, `<app-name>[bot]`. Update anything that recognises Renovate by its author, such as branch rules or automerge settings. To keep the pull requests and Dependency Dashboard the old account opened, set `RENOVATE_IGNORE_PR_AUTHOR=true`, as Renovate's [docs](https://docs.renovatebot.com/self-hosted-configuration/#ignoreprauthor) describe for a change of account.
+The App needs no webhook. Renovate's [GitHub App guide](https://docs.renovatebot.com/modules/platform/github/#running-as-a-github-app) lists the optional extras. With an App token, Renovate's pull requests and commits come from the App's bot account, `<app-name>[bot]`. Update anything that recognises Renovate by its author, such as branch rules or automerge settings. To keep the pull requests and Dependency Dashboard the old account opened, set `ignorePrAuthor: true` in `config.js`, as Renovate's [docs](https://docs.renovatebot.com/self-hosted-configuration/#ignoreprauthor) describe for a change of account.
 
 Some things still need a personal token. GitHub's container and package registries accept only a [personal access token (classic)](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic), so a `ghcr.io` host rule for private images keeps one with `read:packages`. Registry pulls do not count against the GraphQL limit.
 

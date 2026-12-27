@@ -6,8 +6,9 @@
 // /usr/src/app/config.js. Every option is documented at
 // https://docs.renovatebot.com/self-hosted-configuration/
 //
-// Non-secret settings only: every repository's run reads this file, and
-// Renovate runs each repository's own code. With a GitHub App the scheduler
+// No secrets and no names of private repositories in here: every
+// repository's run reads this file, and Renovate runs each repository's own
+// code. With a GitHub App the scheduler
 // gives each repository's run a token for that repository alone. A
 // credential the runs need, such as a private registry's, goes in a
 // variable that RUN_KEEP_ENV lists, and every repository's run can read
@@ -21,7 +22,7 @@ module.exports = {
   // optionally narrowed by autodiscoverFilter,
   autodiscover: true,
   // autodiscoverFilter: ['cplieger/*'],
-  // or, in place of autodiscover, a fixed list:
+  // or, in place of autodiscover, a fixed list, which every run can read:
   // repositories: ['owner/repo', 'cplieger/docker-renovate-scheduler'],
 
   // Onboarding behaviour for a self-hosted org bot.

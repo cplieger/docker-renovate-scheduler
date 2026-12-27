@@ -592,6 +592,11 @@ r 1 "renovate/go: want one ancestor environ node-MainThread row, got 0" "no node
 } >"$W/rep-nohome"
 r 1 "renovate/go: the task's read of its own environ found no HOME and PATH" "the own environ without HOME" "$W/rep-nohome"
 {
+  section renovate/go 'dumb-init EACCES' 'own environ: HOME PATH RENOVATE_TOKEN ' go -
+  section renovate/npm 'dumb-init EACCES' "$own" - lock
+} >"$W/rep-token"
+r 1 "renovate/go: the task's own environ holds RENOVATE_TOKEN" "the run's token in the task's own environ" "$W/rep-token"
+{
   section renovate/go 'dumb-init EACCES' "$own" go -
   section renovate/npm 'dumb-init EACCES' 'own environ: HOME TMPDIR ' - lock
 } >"$W/rep-nopath"

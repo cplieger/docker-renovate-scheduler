@@ -21,7 +21,7 @@ A full run first asks which repositories there are, then goes through them one a
 
 A run that names repositories skips the first step. [Security](hardening.md) explains why the repositories are kept apart and what stays shared.
 
-`RUN_TIMEOUT` is the time for the whole pass. Each single Renovate may take 15 minutes of it. When the time is up, the repositories that are left wait for the next pass and the log names them. A repository whose processes the scheduler once could not end runs last from then on, until it ends complete.
+`RUN_TIMEOUT` is the time for the whole pass. Each single Renovate may take 15 minutes of it. When the time is up, the log names the repositories that are left. The next pass begins at the first one again, so raise `RUN_TIMEOUT` when this happens more than once. A repository whose processes the scheduler once could not end runs last from then on, until it ends complete.
 
 One failed repository does not stop the others. The pass takes the worst result of its repositories.
 
@@ -45,15 +45,15 @@ When the container receives `SIGTERM` or `SIGINT`, from a `docker stop` or a rec
 - Each waiting request is cancelled, and so is a run that has not started Renovate yet, such as one waiting out a GitHub App token rate limit.
 - The `run` commands of cancelled runs receive `cancelled: scheduler shutting down` and exit 1, so your scheduler reports a failed job instead of waiting forever.
 
-Docker stops the container when the process exits or when `stop_grace_period` runs out, whichever comes first. A shorter grace period kills the run in the middle of its work. The example `compose.yaml` uses 10 minutes as a starting point:
+Docker stops the container when the process exits or when `stop_grace_period` runs out, whichever comes first. A shorter grace period kills the run in the middle of its work. The example `compose.yaml` gives it 16 minutes, so it always finishes:
 
 ```yaml
 services:
   renovate:
-    stop_grace_period: 10m  # at least your slowest repository
+    stop_grace_period: 16m  # one repository's 15 minutes, and the clean-up
 ```
 
-The wait never exceeds 15 minutes, because one repository's Renovate may not take longer.
+The container stops as soon as the repository is done, mostly long before that.
 
 When a run leaves a process behind that the scheduler cannot end, the scheduler logs `halting run admission` at ERROR, refuses further runs and exits with an error. This happens whatever the run's result. The container's restart then ends what was left.
 
@@ -63,7 +63,7 @@ The scheduler keeps its health verdict in memory and writes a copy to the health
 
 With the built-in schedule, the container starts unhealthy and turns healthy after the first successful run. When the record on `/data` shows a successful run within the last interval, the startup run is skipped and the container starts healthy. A failed run makes it unhealthy, and the next good run makes it healthy again.
 
-A healthy verdict that no run has renewed within `2 x RUN_INTERVAL + RUN_TIMEOUT` also counts as unhealthy, so a stopped schedule shows as an unhealthy container instead of a quiet one. With the defaults that is 13 hours. A run that waits out a GitHub App token rate limit keeps a healthy verdict fresh while it waits. The metrics page serves a deadline of the same length as `renovate_scheduler_run_deadline_timestamp_seconds`, counted from the last complete full run instead. So `RenovateNoRecentRun` also catches full runs that keep failing while good scoped runs keep the container healthy.
+A healthy verdict that no run has renewed within `2 x RUN_INTERVAL + RUN_TIMEOUT` also counts as unhealthy, so a stopped schedule shows as an unhealthy container instead of a quiet one. With the defaults that is 13 hours. The metrics page serves a deadline of the same length as `renovate_scheduler_run_deadline_timestamp_seconds`, counted from the last complete full run instead. So `RenovateNoRecentRun` also catches full runs that keep failing while good scoped runs keep the container healthy.
 
 With your own scheduler, the container starts healthy, because nothing has failed yet. Each run sets the verdict, and no deadline applies, so a container that waits a long time between runs stays healthy.
 

@@ -40,7 +40,7 @@ services:
     image: ghcr.io/cplieger/docker-renovate-scheduler:latest
     container_name: renovate
     restart: unless-stopped
-    stop_grace_period: 10m  # lets a run in progress finish when the container stops
+    stop_grace_period: 16m  # lets the repository in progress finish when the container stops
 
     # Required for the isolation between repositories: the scheduler starts each
     # repository's Renovate run as a user of its own, which takes these three
@@ -69,8 +69,8 @@ services:
       # Create the folder with "sudo install -d -m 0711 -o 0 -g 0 data" before the first start.
       - "./data:/data"
       # Keep the key outside this folder, which may be a git checkout, with
-      # "sudo install -D -m 0400 -o 0 -g 0 <downloaded key> /etc/docker-renovate-scheduler/app.pem".
-      # A key any other user can read lets any repository's code mint tokens for every repository.
+      # "sudo install -D -m 0400 -o 0 -g 0 downloaded-key.pem /etc/docker-renovate-scheduler/app.pem".
+      # The scheduler does not start when a repository's code could read the key.
       - type: bind
         source: /etc/docker-renovate-scheduler/app.pem
         target: /run/secrets/app.pem
@@ -78,7 +78,7 @@ services:
         bind:
           create_host_path: false
       # Renovate's other settings: copy config.js.example to config.js.
-      # Non-secret settings only: every repository's run reads this file.
+      # No secrets and no names of private repositories: every repository's run reads this file.
       - type: bind
         source: ./config.js
         target: /usr/src/app/config.js
@@ -88,13 +88,13 @@ services:
 ```
 
 1. [Create a GitHub App](https://docs.renovatebot.com/modules/platform/github/#running-as-a-github-app) for your account, with the permissions in [GitHub App authentication](docs/configuration.md#github-app-authentication). Install it on the repositories Renovate looks after, and download its private key.
-2. Put the key where only root can read it, with `sudo install -D -m 0400 -o 0 -g 0 <downloaded key> /etc/docker-renovate-scheduler/app.pem`, then delete the downloaded file.
+2. Put the key where only root can read it, with `sudo install -D -m 0400 -o 0 -g 0 downloaded-key.pem /etc/docker-renovate-scheduler/app.pem`, then delete the downloaded file.
 3. In the folder that holds `compose.yaml`, create the data folder with `sudo install -d -m 0711 -o 0 -g 0 data`.
 4. Copy [`config.js.example`](config.js.example) to `config.js` in the same folder.
 5. In `compose.yaml`, set `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` to your App's numbers. The installation's number is the last part of the address of its settings page.
 6. Run `docker compose up -d`.
 
-Run `docker logs renovate`. You should see `container started`, then a `repository finished` line for each repository and `run finished` at the end, which can take several minutes. If you see `github app key refused`, others can read the key file, so repeat step 2.
+Run `docker logs renovate`. You should see `container started`, then a `repository finished` line for each repository and `run finished` with `result=complete` at the end, which can take several minutes. If you see `github app key refused`, others can read the key file, so repeat step 2.
 
 Your repositories are on another platform, or you want to use a bot account's token? [Without a GitHub App](docs/configuration.md#without-a-github-app) shows the settings that change.
 
@@ -114,7 +114,7 @@ The scheduler reads these settings once at start, so recreate the container afte
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Absolute path inside the container to the App's private key file, a read-only mount only root can read | _(unset)_ |
 | `GITHUB_APP_INSTALLATION_ID` | The installation to use. Unset, the scheduler uses the App's only installation | _(unset)_ |
 | `ALLOW_READABLE_APP_KEY` | `true` starts the container although every repository's code can read the App's key, with a warning | `false` |
-| `RUN_UID_RANGE` | The user numbers the runs use, one per repository. Widen it for more than 999 repositories | `200000-200999` |
+| `RUN_UID_RANGE` | The user numbers the runs use, one per repository. Raise its end when the numbers run out | `200000-200999` |
 
 [What a run gets](docs/configuration.md#what-a-run-gets) shows how to hand a private registry's login to the runs. [Renovate's own settings](docs/configuration.md#renovates-own-settings) lists the few Renovate settings that work differently here.
 

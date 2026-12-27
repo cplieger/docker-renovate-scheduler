@@ -5,7 +5,7 @@ services:
     image: ghcr.io/cplieger/docker-renovate-scheduler:latest
     container_name: renovate
     restart: unless-stopped
-    stop_grace_period: 10m  # lets a run in progress finish when the container stops
+    stop_grace_period: 16m  # lets the repository in progress finish when the container stops
 
     # Required for the isolation between repositories: the scheduler starts each
     # repository's Renovate run as a user of its own, which takes these three
@@ -34,8 +34,8 @@ services:
       # Create the folder with "sudo install -d -m 0711 -o 0 -g 0 data" before the first start.
       - "./data:/data"
       # Keep the key outside this folder, which may be a git checkout, with
-      # "sudo install -D -m 0400 -o 0 -g 0 <downloaded key> /etc/docker-renovate-scheduler/app.pem".
-      # A key any other user can read lets any repository's code mint tokens for every repository.
+      # "sudo install -D -m 0400 -o 0 -g 0 downloaded-key.pem /etc/docker-renovate-scheduler/app.pem".
+      # The scheduler does not start when a repository's code could read the key.
       - type: bind
         source: /etc/docker-renovate-scheduler/app.pem
         target: /run/secrets/app.pem
@@ -43,7 +43,7 @@ services:
         bind:
           create_host_path: false
       # Renovate's other settings: copy config.js.example to config.js.
-      # Non-secret settings only: every repository's run reads this file.
+      # No secrets and no names of private repositories: every repository's run reads this file.
       - type: bind
         source: ./config.js
         target: /usr/src/app/config.js
