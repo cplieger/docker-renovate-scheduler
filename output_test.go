@@ -259,7 +259,7 @@ func TestWorkerOutput_MarksOccurrencesStillArrivingAtACut(t *testing.T) {
 // line ends in the mark where that piece was, also after parts already went
 // out. Serial: swaps slog.Default.
 func TestWorkerOutput_MarksANeedlePrefixAtFlush(t *testing.T) {
-	const secret = "ghs_0123456789abcdef"
+	const secret = "ghs_0123456789abcdef" // gitleaks:allow (made-up token)
 	long := strings.Repeat("a", outputPart+30)
 	for name, tc := range map[string]struct{ text, want string }{
 		"one record":  {"token=" + secret[:9], "token=" + redacted},

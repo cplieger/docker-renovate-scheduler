@@ -425,7 +425,7 @@ var flagCases = []struct{ env, holds string }{
 	{"RENOVATE_PACKAGES_PAT=" + testPAT, "a GitHub token"},
 	{"FINE_GRAINED=" + testFineGrained, "a GitHub token"},
 	{"INSTALLATION=" + testInstallationToken, "a GitHub token"},
-	{`RENOVATE_X={"a":["\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]}`, "a GitHub token"},
+	{`RENOVATE_X={"a":["\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]}`, "a GitHub token"}, // gitleaks:allow (made-up token)
 	{"RENOVATE_REDIS_URL=redis://user:value-not-shown@redis.invalid", "a Redis URL and its login"},
 }
 
@@ -468,7 +468,7 @@ func TestWorkerStart_AppModeFlagsWhatAListedVariableHolds(t *testing.T) {
 	for _, kv := range []string{
 		"RENOVATE_REDIS_URL=", `RENOVATE_CONFIG={"onboarding":false}`, "RENOVATE_TOKEN_X=y", "ghp_LIKE=short",
 		"RENOVATE_X_REPOS=acme/github_pat_rotation_integration_tests", `RENOVATE_HOST_RULES=[{"matchHost":"api.github.com","token":"opaque-rule-token"}]`,
-		"X=ghp_" + strings.Repeat("a", 35), "Y=xghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "URL=https://opaque-url-token@github.com/o/r.git",
+		"X=ghp_" + strings.Repeat("a", 35), "Y=xghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "URL=https://opaque-url-token@github.com/o/r.git", // gitleaks:allow (made-up token)
 	} {
 		name, _, _ := strings.Cut(kv, "=")
 		l := workerStart(worker{uid: 200001}, "minted-token-value", []string{name}, []string{kv}, nil, nil)

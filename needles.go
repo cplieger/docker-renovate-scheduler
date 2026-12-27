@@ -79,7 +79,7 @@ func (c credential) forms() []string {
 		forms = append(forms, b64.EncodeToString([]byte(s)), b64.EncodeToString([]byte(pair)))
 		for k := range 3 {
 			// The characters only s's own bits decide, after k leading bytes.
-			e := b64.EncodeToString(append(make([]byte, k, k+len(s)), s...))
+			e := b64.EncodeToString(append(make([]byte, k), s...))
 			if from, to := (8*k+5)/6, 8*(k+len(s))/6; to > from {
 				fragments = append(fragments, e[from:to])
 			}

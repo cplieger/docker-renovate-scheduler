@@ -96,7 +96,9 @@ function record(req, url, route, repo, authorized, status, exit = null) {
   appendFileSync(logPath, `${JSON.stringify(line)}\n`);
 }
 
-const unknownLog = (line) => appendFileSync(join(stateDir, 'unknown.log'), `${line}\n`);
+const unknownLog = (line) => {
+  appendFileSync(join(stateDir, 'unknown.log'), `${line}\n`);
+};
 
 // The UID that owns the client's socket, from the kernel's socket tables: the row whose
 // local end is the client's port and whose remote end is ours, in tcp, or in tcp6 for a
@@ -107,7 +109,7 @@ function peerUid(sock) {
     ['tcp', '0100007F'],
     ['tcp6', '0000000000000000FFFF00000100007F'],
   ]) {
-    let rows = [];
+    let rows;
     try {
       rows = readFileSync(`/proc/net/${table}`, 'utf8').split('\n').slice(1);
     } catch {

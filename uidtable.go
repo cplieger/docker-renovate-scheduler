@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,23 +36,25 @@ var passwdPath, groupPath = "/etc/passwd", "/etc/group"
 // discovery run's, and each repository gets one of the rest.
 type uidRange struct{ first, last uint32 }
 
-// loadUIDRange reads RUN_UID_RANGE. It refuses a range holding 0, the
-// invalid UID 4294967295, drs's own UID, GID or groups, or any UID or GID the
+// maxUIDBits bounds the UIDs drs hands out to 2147483647, which an int holds
+// on every platform and which leaves out 4294967295, no valid UID.
+const maxUIDBits = 31
+
+// loadUIDRange reads RUN_UID_RANGE. It refuses a range holding 0 or a UID
+// past maxUIDBits, drs's own UID, GID or groups, or any UID or GID the
 // image's account files name, since a worker running with one would have
 // that account's or group's access.
 func loadUIDRange() (uidRange, error) {
 	lo, hi, ok := strings.Cut(cmp.Or(envx.String(envx.K(envRunUIDRange)), defaultUIDRange), "-")
-	first, errFirst := strconv.ParseUint(lo, 10, 32)
-	last, errLast := strconv.ParseUint(hi, 10, 32)
+	first, errFirst := strconv.ParseUint(lo, 10, maxUIDBits)
+	last, errLast := strconv.ParseUint(hi, 10, maxUIDBits)
 	if !ok || errFirst != nil || errLast != nil {
-		return uidRange{}, errors.New("RUN_UID_RANGE is not two decimal UIDs joined by a hyphen")
+		return uidRange{}, errors.New("RUN_UID_RANGE is not two decimal UIDs up to 2147483647 joined by a hyphen")
 	}
 	r := uidRange{first: uint32(first), last: uint32(last)}
 	switch {
 	case r.first == 0:
 		return uidRange{}, errors.New("RUN_UID_RANGE holds UID 0")
-	case r.last == math.MaxUint32:
-		return uidRange{}, errors.New("RUN_UID_RANGE holds 4294967295, which is no valid UID")
 	case r.last <= r.first:
 		return uidRange{}, fmt.Errorf("RUN_UID_RANGE %d-%d holds fewer than two UIDs: one for discovery, one per repository", r.first, r.last)
 	}
