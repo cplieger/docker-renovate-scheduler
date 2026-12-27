@@ -38,10 +38,12 @@ func main() {
 		os.Exit(runClient(socketPath(), os.Args[2:]))
 	case "clean":
 		os.Exit(cleanOwnState(os.Args[2:]))
+	case "can-read":
+		os.Exit(canRead(os.Args[2:]))
 	case "worker":
 		os.Exit(runWorker(os.Args[2:]))
 	default:
-		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health, clean, worker")
+		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health, clean, can-read, worker")
 		os.Exit(2)
 	}
 }

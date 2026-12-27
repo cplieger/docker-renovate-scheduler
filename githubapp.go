@@ -80,6 +80,7 @@ func discoveryGrant() creds.AppGrant {
 type appConfig struct {
 	key            *creds.AppKey
 	proxy          proxySetting // the proxy the token requests leave through; zero is a direct dial
+	keyFile        string       // where key was read, for checkKeyReach
 	appID          int
 	installationID int64 // 0 resolves the App's single installation at first use
 }
@@ -144,7 +145,7 @@ func newAppConfig(ctx context.Context, appID int, installationID int64) (*appCon
 	if err != nil {
 		return nil, err
 	}
-	return &appConfig{key: key, proxy: proxy, appID: appID, installationID: installationID}, nil
+	return &appConfig{key: key, keyFile: path, proxy: proxy, appID: appID, installationID: installationID}, nil
 }
 
 // githubAPIProxy is the proxy the token requests leave through, zero for a

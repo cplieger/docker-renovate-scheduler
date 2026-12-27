@@ -100,6 +100,9 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 	}
 
 	rng, err := startSettings()
+	if err == nil {
+		err = checkKeyReach(ctx, app, newWorker(rng.first))
+	}
 	if err != nil {
 		return daemonStopped(err)
 	}

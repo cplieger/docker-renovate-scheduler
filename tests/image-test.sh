@@ -2,7 +2,8 @@
 # Runs, inside the image and under the flags the README deploys it with,
 # the tests that only those flags can prove: TestRepoState_UnderTheDeployedCapabilities
 # makes, keeps, empties and retires a run's folder as UID 0 holding only
-# CHOWN, SETGID and SETUID. The Dockerfile's drs-test stage builds the test
+# CHOWN, SETGID and SETUID, and TestCheckKeyReach_AsARunSeesTheKey tries App
+# keys of several modes as a run's UID. The Dockerfile's drs-test stage builds the test
 # binary from this checkout. Usage: tests/image-test.sh [<image-ref>]
 set -euo pipefail
 
@@ -43,18 +44,20 @@ run=(--name "$NAME" --cidfile "$BIN/cid" -i --network none --user 0:0
   --tmpfs /run/drs:mode=0700 --tmpfs "/test-tmp:rw,exec,mode=0711"
   -e TMPDIR=/test-tmp --entrypoint sh)
 load='cat > /test-tmp/drs.test && chmod 0755 /test-tmp/drs.test && exec /test-tmp/drs.test "$@"'
-test=TestRepoState_UnderTheDeployedCapabilities
-if ! out=$(timeout -k 30 300 docker run "${run[@]}" "$IMG" -c "$load" sh -test.v -test.count=1 -test.run "^$test\$" <"$BIN/drs.test" 2>&1); then
+tests=(TestRepoState_UnderTheDeployedCapabilities TestCheckKeyReach_AsARunSeesTheKey)
+if ! out=$(timeout -k 30 300 docker run "${run[@]}" "$IMG" -c "$load" sh -test.v -test.count=1 -test.run "^($(IFS='|' && printf '%s' "${tests[*]}"))\$" <"$BIN/drs.test" 2>&1); then
   printf '%s\n' "$out" >&2
-  fail "$test failed in the image"
+  fail "${tests[*]} failed in the image"
 fi
-# The test skips itself under any other capability set, so only its PASS
-# line proves it ran under the deployed one.
-if ! grep -qE "^--- PASS: $test \(" <<<"$out"; then
-  printf '%s\n' "$out" >&2
-  fail "$test did not pass in the image (a skip means the flags above no longer give exactly CHOWN, SETGID and SETUID)"
-fi
-# The test's container ran under compose.yaml's isolation settings, as docker compose
+# Each test skips itself under other rights, so only its PASS line proves it ran
+# under the deployed ones.
+for test in "${tests[@]}"; do
+  if ! grep -qE "^--- PASS: $test \(" <<<"$out"; then
+    printf '%s\n' "$out" >&2
+    fail "$test did not pass in the image (a skip means the flags above no longer give root exactly CHOWN, SETGID and SETUID)"
+  fi
+done
+# The tests' container ran under compose.yaml's isolation settings, as docker compose
 # renders them, read back from the container and compared in the image's node. It mounts
 # none of compose's volumes, which the smoke's mounts check compares.
 timeout -k 10 60 docker compose -f "$DIR/compose.yaml" config --format json >"$BIN/compose.json" \
@@ -67,4 +70,4 @@ if ! flags=$(timeout -k 10 120 docker run --rm -i --name "$NAME-flags" --network
   printf '%s\n' "$flags" >&2
   fail "the test container did not run under compose.yaml's isolation settings"
 fi
-printf 'docker-renovate-scheduler image test: %s passed in the image as UID 0 with CHOWN, SETGID and SETUID only; %s\n' "$test" "$flags"
+printf 'docker-renovate-scheduler image test: %s passed in the image as UID 0 with CHOWN, SETGID and SETUID only; %s\n' "${tests[*]}" "$flags"

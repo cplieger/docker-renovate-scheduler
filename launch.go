@@ -23,7 +23,7 @@ const (
 // from a worker's environment, so none reaches Renovate or a repository's
 // code; TestDrsSettings_NameEveryRead holds the list to the reads.
 var drsSettings = [...]string{
-	envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline,
+	envAllowReadableKey, envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline,
 	envAllowedHosts, envMetricsListenAddr, envRunInterval, envRunKeepEnv, envRunTimeout, envRunUIDRange,
 }
 
