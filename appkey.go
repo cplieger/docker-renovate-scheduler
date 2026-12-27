@@ -7,16 +7,21 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"syscall"
 
 	"github.com/cplieger/go/envx/v3"
+	"github.com/cplieger/go/health/v2"
 )
 
 const (
 	envAllowReadableKey = "ALLOW_READABLE_APP_KEY"
-	// keyClosed is the can-read subcommand's exit code for a file its UID
-	// cannot open.
-	keyClosed = 4
-	keyFix    = "on the host, give the key file to root (chown root:root) and close it to everybody else (chmod 0400), then restart the container"
+	// workerCannot is the can subcommand's exit code for a path closed to its
+	// UID.
+	workerCannot = 4
+	// access(2)'s W_OK and X_OK: making an entry in a folder takes both.
+	accessWrite, accessEnter = 2, 1
+
+	keyFix = "on the host, give the key file to root (chown root:root) and close it to everybody else (chmod 0400), then restart the container"
 )
 
 // errKeyReadable is drs's refusal of an App key the code of every repository
@@ -28,7 +33,7 @@ var errKeyReadable = errors.New("the code a run starts can read the GitHub App's
 // access to it: a UID no account names, and no group. So one try as w, the
 // discovery run's worker, answers for all, whatever grants the access: a
 // mode, an access-control list, or a folder above it.
-func checkKeyReach(ctx context.Context, app *appConfig, w worker) error {
+func checkKeyReach(ctx context.Context, app *appConfig, w worker, doors openDoors) error {
 	if app == nil {
 		return nil
 	}
@@ -37,7 +42,7 @@ func checkKeyReach(ctx context.Context, app *appConfig, w worker) error {
 		slog.Error("setting refused", "error", err, "hint", "set it to true or false, or remove it")
 		return err
 	}
-	readable, err := workerCanRead(ctx, w, app.keyFile)
+	readable, err := workerCan(ctx, w, "read", app.keyFile)
 	switch {
 	case err != nil:
 		slog.Error("github app key not checked", "path", app.keyFile, "error", err,
@@ -47,6 +52,7 @@ func checkKeyReach(ctx context.Context, app *appConfig, w worker) error {
 		return nil
 	case allowed:
 		slog.Warn("every run can read the github app key", "path", app.keyFile, "setting", envAllowReadableKey, "fix", keyFix)
+		doors.add(health.DataReachWide().Name, idAppKey)
 		return nil
 	}
 	slog.Error("github app key refused", "path", app.keyFile, "error", errKeyReadable,
@@ -54,16 +60,17 @@ func checkKeyReach(ctx context.Context, app *appConfig, w worker) error {
 	return errKeyReadable
 }
 
-// workerCanRead reports whether w can open path, asked of a child running as
-// w. A child that gives neither answer is an error. Under drs's own UID, which
-// loadUIDRange refuses and only a test's worker has, there is nothing to ask.
-func workerCanRead(ctx context.Context, w worker, path string) (bool, error) {
+// workerCan reports whether w can do what ("read" a file, "write" into a
+// folder) with path, asked of a child running as w. A child that gives neither
+// answer is an error. Under drs's own UID, which loadUIDRange refuses and only
+// a test's worker has, there is nothing to ask.
+func workerCan(ctx context.Context, w worker, what, path string) (bool, error) {
 	if int(w.uid) == os.Geteuid() {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, fsCallBudget)
 	defer cancel()
-	cmd, _, err := asWorker(ctx, w.uid, w.gid, "can-read", path)
+	cmd, _, err := asWorker(ctx, w.uid, w.gid, "can", what, path)
 	if err != nil {
 		return false, err
 	}
@@ -71,28 +78,39 @@ func workerCanRead(ctx context.Context, w worker, path string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == keyClosed {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == workerCannot {
 		return false, nil
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return false, fmt.Errorf("open it as UID %d: %w", w.uid, err)
+	return false, fmt.Errorf("try it as UID %d: %w", w.uid, err)
 }
 
-// canRead is the can-read subcommand, which drs runs as a worker UID: exit
-// code 0 when that UID can open args' one path, keyClosed when it cannot. It
-// refuses UID 0, whose answer says nothing about a run.
-func canRead(args []string) int {
-	if len(args) != 1 || os.Geteuid() == 0 {
-		slog.Error("can-read takes one path and runs only as a repository UID")
+// canUse is the can subcommand, which drs runs as a worker UID: exit code 0
+// when that UID can read the file or write into the folder args name,
+// workerCannot when it cannot. It refuses UID 0, whose answer says nothing
+// about a run.
+func canUse(args []string) int {
+	if len(args) != 2 || os.Geteuid() == 0 {
+		slog.Error("can takes read or write and one path, and runs only as a repository UID")
 		return workerRefused
 	}
 	watchStopLine()
-	f, err := os.Open(args[0]) //nolint:gosec // drs passes the App key's own path
-	if err != nil {
-		return keyClosed
+	var err error
+	switch args[0] {
+	case "read":
+		var f *os.File
+		if f, err = os.Open(args[1]); err == nil { //nolint:gosec // drs passes the App key's own path
+			_ = f.Close()
+		}
+	case "write":
+		err = syscall.Access(args[1], accessWrite|accessEnter)
+	default:
+		return workerRefused
 	}
-	_ = f.Close()
+	if err != nil {
+		return workerCannot
+	}
 	return 0
 }

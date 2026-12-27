@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
 )
@@ -28,6 +29,9 @@ func TestMetricsPageMatchesGolden(t *testing.T) {
 	reg, m := newMetricsRegistry("built-in", "app", runBoot{
 		start: time.Now(), last: scheduler.RunRecord{Time: at(6, 0), OK: true}, known: true, gap: 13 * time.Hour,
 	})
+	doors := openDoors{codeTokenInRun: {"env:gh_token"}}
+	doors.add(health.DataReachWide().Name, idStateRoot)
+	doors.register(reg, []string{"GH_TOKEN", "GOPROXY"})
 
 	m.observe(scopeFull, runVerdict{result: resultAborted, exitCode: -1}, 270500*time.Millisecond, at(12, 0), time.Time{})
 	m.observe(scopeScoped, runVerdict{result: resultComplete, ok: true}, 17*time.Minute, at(13, 0), time.Time{})

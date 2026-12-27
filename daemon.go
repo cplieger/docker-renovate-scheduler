@@ -99,7 +99,8 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 		return daemonStopped(err)
 	}
 
-	rng, err := startSettings(ctx, app)
+	doors := openDoors{}
+	rng, err := startSettings(ctx, app, doors)
 	if err != nil {
 		return daemonStopped(err)
 	}
@@ -120,10 +121,11 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 	// live one's health file alone; NewStatus removes a stale one.
 	st := health.NewStatus(health.WithMarker(healthMarkerPath()))
 
-	if err = prepareStateRoot(ctx, gate); err != nil {
+	if err = prepareStateRoot(ctx, gate, doors); err != nil {
 		_ = ln.Close()
 		return daemonStopped(err)
 	}
+	checkDataDir(ctx, gate, newWorker(rng.first), doors)
 	stateLock, err := lockState(ctx, gate)
 	if err != nil {
 		logDirError("state directory lock refused", stateRoot, err, lockHint(err))
@@ -171,6 +173,7 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 		own := os.Environ()
 		left, flags := envNotes(own, runEnvironment(worker{}, true, "", keep, own, nil, nil), false)
 		logRunEnv("drs's environment", slog.LevelInfo, left, flags)
+		doors.tokensInRuns(flags)
 	}
 	var installationID int64
 	if app != nil {
@@ -181,6 +184,7 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 	lease := runLease(interval, scheduleEnabled, runTimeout)
 	boot.start, boot.gap = time.Now(), lease
 	reg, metrics := newMetricsRegistry(modeName(scheduleEnabled), authName(app), boot)
+	doors.register(reg, keep)
 	d := &daemon{
 		queue:          trigger.NewQueue[runPayload](queueCapacity),
 		status:         st,
@@ -723,7 +727,7 @@ const (
 // startSettings checks drs's environment for Renovate (checkRenovateEnv),
 // then reads RUN_UID_RANGE, whose first UID tries app's key (checkKeyReach);
 // it logs a refusal with its hint.
-func startSettings(ctx context.Context, app *appConfig) (uidRange, error) {
+func startSettings(ctx context.Context, app *appConfig, doors openDoors) (uidRange, error) {
 	if err := checkRenovateEnv(); err != nil {
 		return uidRange{}, err
 	}
@@ -733,7 +737,7 @@ func startSettings(ctx context.Context, app *appConfig) (uidRange, error) {
 			"hint", "set RUN_UID_RANGE to UIDs no account of the image uses, such as the default "+defaultUIDRange)
 		return rng, err
 	}
-	return rng, checkKeyReach(ctx, app, newWorker(rng.first))
+	return rng, checkKeyReach(ctx, app, newWorker(rng.first), doors)
 }
 
 // checkRenovateEnv refuses Renovate's local platform in drs's environment

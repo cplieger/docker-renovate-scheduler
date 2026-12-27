@@ -12,13 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/slogx/capture"
 )
 
 // TestCheckKeyReach_AsARunSeesTheKey: drs starts only when a run's UID cannot
 // open the App key, whatever keeps it out, and with ALLOW_READABLE_APP_KEY it
 // starts with a warning. Only root can become that UID, so CI runs this in the
-// image (tests/image-test.sh); TestCanRead_AnswersForItsOwnUID runs anywhere.
+// image (tests/image-test.sh); TestCanUse_AnswersForItsOwnUID runs anywhere.
 func TestCheckKeyReach_AsARunSeesTheKey(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to start a child as another UID")
@@ -53,7 +54,11 @@ func TestCheckKeyReach_AsARunSeesTheKey(t *testing.T) {
 			}
 			t.Setenv(envAllowReadableKey, tc.allow)
 			rec := capture.Default(t)
-			err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, worker{200001, 200001})
+			doors := openDoors{}
+			err := checkKeyReach(t.Context(), &appConfig{keyFile: key}, worker{200001, 200001}, doors)
+			if got := len(doors[health.DataReachWide().Name]) == 1; got != tc.warned {
+				t.Errorf("open doors = %v, want the key: %t", doors, tc.warned)
+			}
 			if got := errors.Is(err, errKeyReadable); got != tc.refused || (err != nil) != tc.refused {
 				t.Errorf("checkKeyReach() = %v, want a refusal: %t", err, tc.refused)
 			}
@@ -83,10 +88,10 @@ func TestCheckKeyReach_AsARunSeesTheKey(t *testing.T) {
 func TestCheckKeyReach_RefusesWhatItCannotTell(t *testing.T) {
 	app := &appConfig{keyFile: "/nonexistent/app.pem"}
 	t.Setenv(envAllowReadableKey, "ture")
-	if err := checkKeyReach(t.Context(), app, worker{200001, 200001}); err == nil {
+	if err := checkKeyReach(t.Context(), app, worker{200001, 200001}, openDoors{}); err == nil {
 		t.Error("checkKeyReach() with a malformed setting = nil, want an error")
 	}
-	if err := checkKeyReach(t.Context(), nil, worker{200001, 200001}); err != nil {
+	if err := checkKeyReach(t.Context(), nil, worker{200001, 200001}, openDoors{}); err != nil {
 		t.Errorf("checkKeyReach() in token mode = %v, want nil", err)
 	}
 	t.Setenv(envAllowReadableKey, "true")
@@ -98,14 +103,14 @@ func TestCheckKeyReach_RefusesWhatItCannotTell(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := checkKeyReach(ctx, app, worker{uid, gid}); err == nil {
+	if err := checkKeyReach(ctx, app, worker{uid, gid}, openDoors{}); err == nil {
 		t.Error("checkKeyReach() with a child that never answers = nil, want an error")
 	}
 }
 
-// TestCanRead_AnswersForItsOwnUID: the subcommand's exit code is what its own
+// TestCanUse_AnswersForItsOwnUID: the subcommand's exit code is what its own
 // UID can open, and root, whose answer says nothing about a run, is refused.
-func TestCanRead_AnswersForItsOwnUID(t *testing.T) {
+func TestCanUse_AnswersForItsOwnUID(t *testing.T) {
 	root := workerRoot(t)
 	uid, gid := testWorker(t)
 	open, closed := filepath.Join(root, "open"), filepath.Join(root, "closed")
@@ -117,7 +122,7 @@ func TestCanRead_AnswersForItsOwnUID(t *testing.T) {
 	}
 	code := func(uid, gid uint32, args ...string) int {
 		t.Helper()
-		cmd, _, err := asWorker(t.Context(), uid, gid, append([]string{"can-read"}, args...)...)
+		cmd, _, err := asWorker(t.Context(), uid, gid, append([]string{"can"}, args...)...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,21 +135,36 @@ func TestCanRead_AnswersForItsOwnUID(t *testing.T) {
 		}
 		return 0
 	}
-	if got := code(uid, gid, open); got != 0 {
-		t.Errorf("can-read of an open file exits %d, want 0", got)
+	if got := code(uid, gid, "read", open); got != 0 {
+		t.Errorf("can read of an open file exits %d, want 0", got)
 	}
-	if got := code(uid, gid, closed); got != keyClosed {
-		t.Errorf("can-read of a closed file exits %d, want %d", got, keyClosed)
+	if got := code(uid, gid, "read", closed); got != workerCannot {
+		t.Errorf("can read of a closed file exits %d, want %d", got, workerCannot)
 	}
-	if got := code(uid, gid, filepath.Join(root, "missing")); got != keyClosed {
-		t.Errorf("can-read of a missing file exits %d, want %d", got, keyClosed)
+	if got := code(uid, gid, "read", filepath.Join(root, "missing")); got != workerCannot {
+		t.Errorf("can read of a missing file exits %d, want %d", got, workerCannot)
 	}
 	if got := code(uid, gid); got != workerRefused {
-		t.Errorf("can-read of nothing exits %d, want %d", got, workerRefused)
+		t.Errorf("can read of nothing exits %d, want %d", got, workerRefused)
+	}
+	writable, shut := filepath.Join(root, "writable"), filepath.Join(root, "shut")
+	for path, mode := range map[string]os.FileMode{writable: 0o777, shut: 0o555} {
+		if err := errors.Join(os.Mkdir(path, 0o700), os.Chmod(path, mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := code(uid, gid, "write", writable); got != 0 {
+		t.Errorf("can write into an open folder exits %d, want 0", got)
+	}
+	if got := code(uid, gid, "write", shut); got != workerCannot {
+		t.Errorf("can write into a closed folder exits %d, want %d", got, workerCannot)
+	}
+	if got := code(uid, gid, "delete", writable); got != workerRefused {
+		t.Errorf("can delete exits %d, want %d", got, workerRefused)
 	}
 	if os.Geteuid() == 0 {
-		if got := code(0, 0, open); got != workerRefused {
-			t.Errorf("can-read as root exits %d, want %d", got, workerRefused)
+		if got := code(0, 0, "read", open); got != workerRefused {
+			t.Errorf("can read as root exits %d, want %d", got, workerRefused)
 		}
 	}
 }

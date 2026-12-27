@@ -84,6 +84,13 @@ renovate_scheduler_failing_since_timestamp_seconds{scope="scoped"} 1772361000
 # HELP renovate_scheduler_info Always 1; the labels name the scheduling mode and the GitHub auth mode.
 # TYPE renovate_scheduler_info gauge
 renovate_scheduler_info{auth="app",mode="built-in"} 1
+# HELP renovate_scheduler_condition 1 while something stands open that a run could use beyond its own repository, by what it is; 0 otherwise.
+# TYPE renovate_scheduler_condition gauge
+renovate_scheduler_condition{code="data_reach_wide",id="app_key:file"} 0
+renovate_scheduler_condition{code="data_reach_wide",id="data_dir:folder"} 0
+renovate_scheduler_condition{code="data_reach_wide",id="state_root:folder"} 1
+renovate_scheduler_condition{code="github_token_in_run",id="env:gh_token"} 1
+renovate_scheduler_condition{code="github_token_in_run",id="env:goproxy"} 0
 # HELP renovate_scheduler_run_deadline_timestamp_seconds Unix time by which the next complete full run is due; 0 while RUN_INTERVAL is off.
 # TYPE renovate_scheduler_run_deadline_timestamp_seconds gauge
 renovate_scheduler_run_deadline_timestamp_seconds 1772391600

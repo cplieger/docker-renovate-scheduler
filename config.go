@@ -13,6 +13,7 @@ import (
 
 	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/filesafe"
+	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/httpserver/v3"
 	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/slogx"
@@ -164,7 +165,7 @@ func prepareRuntimeRoot(ctx context.Context, gate *fsGate) error {
 
 // prepareStateRoot prepares stateRoot. A grant the operator's setup adds is
 // warned about, never refused or changed.
-func prepareStateRoot(ctx context.Context, gate *fsGate) error {
+func prepareStateRoot(ctx context.Context, gate *fsGate, doors openDoors) error {
 	reach, err := gate.prepare(ctx, stateRoot)
 	if err != nil {
 		logStateDirError(err)
@@ -174,6 +175,7 @@ func prepareStateRoot(ctx context.Context, gate *fsGate) error {
 		slog.Warn("state directory reachable by others", "path", stateRoot, "reach", reach.String(),
 			"hint", "per-repository isolation does not hold for whoever the grant covers; make "+stateRoot+
 				" mode 0700 with no access-control entries")
+		doors.add(health.DataReachWide().Name, idStateRoot)
 	}
 	return nil
 }
