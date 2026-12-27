@@ -18,7 +18,6 @@ import (
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/go/measure/v3"
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx"
 	"github.com/cplieger/go/slogx/capture"
@@ -28,8 +27,14 @@ import (
 // returns a function that reads every line written so far.
 func logLines(t *testing.T) func() []string {
 	t.Helper()
+	return logLinesAt(t, slog.LevelDebug)
+}
+
+// logLinesAt is logLines with the handler at level.
+func logLinesAt(t *testing.T, level slog.Level) func() []string {
+	t.Helper()
 	var buf bytes.Buffer
-	h, _ := slogx.NewHandler(slogx.Options{Output: &buf, Level: slog.LevelDebug})
+	h, _ := slogx.NewHandler(slogx.Options{Output: &buf, Level: level})
 	capture.SwapDefault(t, slog.New(h))
 	return func() []string {
 		return strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
@@ -95,19 +100,19 @@ type runPath struct {
 	shutdown  bool
 }
 
+// seamResult ends the run of a repository as res, after a discovery run
+// that lists testRepo (discovering).
 func seamResult(res runResult) func(t *testing.T, d *daemon) {
 	return func(_ *testing.T, d *daemon) {
-		d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+		d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 			return res
-		}
+		})
 	}
 }
 
 func shellRunner(script string) func(t *testing.T, d *daemon) {
 	return func(_ *testing.T, d *daemon) {
-		d.newCmd = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-			return newTestCommand(ctx, "sh", "-c", script)
-		}
+		d.command = shell(script)
 	}
 }
 
@@ -137,14 +142,6 @@ func rateLimitedOnce(then http.HandlerFunc) func(t *testing.T, d *daemon) {
 	}
 }
 
-// tokenExpiringSoon mints a token that leaves a run about two seconds once
-// tokenExpiryMargin is kept, under a RUN_TIMEOUT of an hour.
-func tokenExpiringSoon(t *testing.T, d *daemon) {
-	expiry := time.Now().Add(tokenExpiryMargin + 3*time.Second).UTC().Format(time.RFC3339)
-	tokenServer(http.StatusCreated, tokenBodyExpiring(expiry))(t, d)
-	d.timeout = time.Hour
-}
-
 func pastGrace(setup func(t *testing.T, d *daemon)) func(t *testing.T, d *daemon) {
 	return func(t *testing.T, d *daemon) {
 		setup(t, d)
@@ -160,9 +157,7 @@ var runPaths = []runPath{
 	{name: "renovate aborts", setup: shellRunner("exit 134"), completed: true, result: resultAborted, exitCode: 134},
 	{name: "renovate cannot start", setup: func(t *testing.T, d *daemon) {
 		missing := filepath.Join(t.TempDir(), "missing")
-		d.newCmd = func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-			return newTestCommand(ctx, missing)
-		}
+		d.command = func(*launch) []string { return []string{missing} }
 	}, completed: true, result: resultStartFailed, exitCode: noExitCode},
 	{name: "run past RUN_TIMEOUT", setup: func(t *testing.T, d *daemon) {
 		shellRunner("sleep 30")(t, d)
@@ -170,13 +165,13 @@ var runPaths = []runPath{
 	}, completed: true, result: resultTimedOut, exitCode: noExitCode},
 	{name: "repository error inside the grace", setup: shellRunner("exit 7"), completed: true, result: resultRepositoryError, exitCode: 7, ok: true, tolerated: true, healthy: true},
 	{name: "repository error past the grace", setup: pastGrace(shellRunner("exit 7")), completed: true, result: resultRepositoryError, exitCode: 7},
-	{name: "process group survives", setup: seamResult(runResult{err: scheduler.ErrGroupSurvived, outcome: runContained, exitCode: 0}), completed: true, result: resultContained},
-	{name: "base directory unwritable", setup: func(t *testing.T, _ *daemon) {
+	{name: "processes not proven gone", setup: seamResult(runResult{err: errNotProvenGone, outcome: runContained, exitCode: noExitCode}), completed: true, result: resultContained, exitCode: noExitCode},
+	{name: "state directory unwritable", setup: func(t *testing.T, _ *daemon) {
 		file := filepath.Join(t.TempDir(), "not-a-dir")
 		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("RENOVATE_BASE_DIR", file)
+		stateRoot = file
 	}, completed: true, result: resultPreflightFailed, exitCode: noExitCode},
 	{name: "token outage inside the grace", setup: tokenServer(http.StatusServiceUnavailable, `{"message":"unavailable"}`), completed: true, result: resultTokenUnavailable, exitCode: noExitCode, ok: true, tolerated: true, healthy: true},
 	{name: "token outage past the grace", setup: pastGrace(tokenServer(http.StatusServiceUnavailable, `{"message":"unavailable"}`)), completed: true, result: resultTokenUnavailable, exitCode: noExitCode},
@@ -188,10 +183,6 @@ var runPaths = []runPath{
 	{name: "token rate-limited, then an outage", setup: rateLimitedOnce(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, `{"message":"unavailable"}`)
 	}), completed: true, result: resultTokenUnavailable, exitCode: noExitCode, ok: true, tolerated: true, healthy: true},
-	{name: "run past the token's life", setup: func(t *testing.T, d *daemon) {
-		tokenExpiringSoon(t, d)
-		shellRunner("sleep 30")(t, d)
-	}, completed: true, result: resultTimedOut, exitCode: noExitCode},
 	{name: "halted by a surviving group", setup: func(_ *testing.T, d *daemon) { d.halted = true }},
 	{name: "shutdown before the run", shutdown: true},
 }
@@ -208,7 +199,7 @@ func runThrough(t *testing.T, p *runPath) (trigger.Result, []map[string]string, 
 // runLinesThrough is runThrough returning every log line the run wrote.
 func runLinesThrough(t *testing.T, p *runPath) (trigger.Result, []string, bool) {
 	t.Helper()
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	return runOnLines(t, d, p)
 }
@@ -320,7 +311,7 @@ func TestARateLimitedRunCountsItsFailureFromTheWaitsEnd(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			synctest.Test(t, func(t *testing.T) {
 				read := logLines(t)
 				d, _ := newBareDaemon(t, nil)
@@ -336,9 +327,10 @@ func TestARateLimitedRunCountsItsFailureFromTheWaitsEnd(t *testing.T) {
 					tt.after(w, r)
 				}, forgeapi.WithRetries(0))
 				d.installationID = testInstallation
-				d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+				d.timeout = 2 * wait
+				d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 					return runResult{outcome: tt.outcome}
-				}
+				})
 				d.status.Set(true)
 				start := time.Now()
 
@@ -381,7 +373,6 @@ func TestARateLimitedRunCountsItsFailureFromTheWaitsEnd(t *testing.T) {
 // runDaemon: each writes exactly one ERROR daemon stopped line. Not parallel:
 // it swaps slog.Default and uses the package-global health marker path.
 func TestRunDaemonErrorReturnsLogDaemonStopped(t *testing.T) {
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 	cases := []struct {
 		setup func(t *testing.T) string
 		run   func(t *testing.T, sock string) error
@@ -401,12 +392,44 @@ func TestRunDaemonErrorReturnsLogDaemonStopped(t *testing.T) {
 			t.Cleanup(func() { _ = ln.Close() })
 			return sock
 		}},
-		{name: "base directory unwritable", setup: func(t *testing.T) string {
+		{name: "state directory not a directory", setup: func(t *testing.T) string {
 			file := filepath.Join(t.TempDir(), "not-a-dir")
 			if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("RENOVATE_BASE_DIR", file)
+			stateRoot = file
+			return testSocketPath(t)
+		}},
+		{name: "state directory a symlink", setup: func(t *testing.T) string {
+			link := filepath.Join(t.TempDir(), "drs")
+			if err := os.Symlink(stateRoot, link); err != nil {
+				t.Fatal(err)
+			}
+			stateRoot = link
+			return testSocketPath(t)
+		}},
+		{name: "RUN_UID_RANGE refused", setup: func(t *testing.T) string {
+			t.Setenv("RUN_UID_RANGE", "0-10")
+			return testSocketPath(t)
+		}},
+		{name: "RENOVATE_PLATFORM refused", setup: func(t *testing.T) string {
+			t.Setenv(envRenovatePlatform, "local")
+			return testSocketPath(t)
+		}},
+		{name: "state directory lock refused", setup: func(t *testing.T) string {
+			holdStateLock(t)
+			return testSocketPath(t)
+		}},
+		{name: "UID table refused", setup: func(t *testing.T) string {
+			if err := os.WriteFile(uidTablePath(), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return testSocketPath(t)
+		}},
+		{name: "runtime directory open to the group", setup: func(t *testing.T) string {
+			if err := os.Chmod(runtimeRoot, 0o770); err != nil {
+				t.Fatal(err)
+			}
 			return testSocketPath(t)
 		}},
 		{name: "metrics address malformed", setup: func(t *testing.T) string {
@@ -417,7 +440,7 @@ func TestRunDaemonErrorReturnsLogDaemonStopped(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			t.Setenv("RUN_INTERVAL", "off")
 			t.Setenv("METRICS_LISTEN_ADDR", "")
 			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
@@ -458,11 +481,11 @@ func runContainedDaemon(t *testing.T, sock string) error {
 		t.Fatal(err)
 	}
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-		return runResult{err: scheduler.ErrGroupSurvived, outcome: runContained}
+	d.runOnce = func(context.Context, time.Duration, string, *launch, runCommand) runResult {
+		return runResult{err: errNotProvenGone, outcome: runContained}
 	}
 	done := make(chan error, 1)
-	go func() { done <- d.run(t.Context(), ln, sock, time.Hour, false, time.Time{}) }()
+	go func() { done <- d.run(t.Context(), ln, sock, time.Hour, false, lastRun{}) }()
 	if code := runClient(sock, nil); code != 1 {
 		t.Errorf("runClient() = %d, want 1", code)
 	}
@@ -479,7 +502,7 @@ func runContainedDaemon(t *testing.T, sock string) error {
 // a requested shutdown is not an abnormal exit. Not parallel: it swaps
 // slog.Default.
 func TestDaemonNeverLogsDaemonStoppedOnACleanShutdown(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	sock := testSocketPath(t)
 	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
 	if err != nil {
@@ -489,7 +512,7 @@ func TestDaemonNeverLogsDaemonStoppedOnACleanShutdown(t *testing.T) {
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.run(ctx, ln, sock, time.Hour, false, time.Time{}); err != nil {
+	if err := d.run(ctx, ln, sock, time.Hour, false, lastRun{}); err != nil {
 		t.Fatalf("run() after a requested shutdown = %v, want nil", err)
 	}
 	if n := rec.CountExact(daemonStoppedMsg); n != 0 {

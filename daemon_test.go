@@ -12,19 +12,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/cplieger/go/health/v2"
+	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/measure/v3"
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx/capture"
 )
 
-func newTestDaemon(t *testing.T, runner scheduler.CommandRunner) (*daemon, context.CancelFunc, <-chan struct{}) {
+func newTestDaemon(t *testing.T, runner runCommand) (*daemon, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	d, _ := newBareDaemon(t, runner)
@@ -57,7 +57,7 @@ func submitWait(t *testing.T, d *daemon, j *trigger.Job[runPayload]) trigger.Res
 }
 
 func TestExecutor_RunsJobsInOrderWithTheirScopes(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	var argsLog [][]string
 	d, _, _ := newTestDaemon(t, recordingRunner("true", &argsLog))
 
@@ -69,14 +69,17 @@ func TestExecutor_RunsJobsInOrderWithTheirScopes(t *testing.T) {
 	if out := submitWait(t, d, b); !out.OK {
 		t.Errorf("job b outcome ok=false, want true")
 	}
-	if len(argsLog) != 2 {
-		t.Fatalf("runner invoked %d times, want 2", len(argsLog))
+	if len(argsLog) != 3 {
+		t.Fatalf("runner invoked %d times, want 3: a's repository, b's discovery and its one repository", len(argsLog))
 	}
-	if want := []string{"renovate", "owner/a"}; !slices.Equal(argsLog[0], want) {
+	if want := []string{"renovate", "--redis-url=", "--delete-config-file=false", "--delete-additional-config-file=false", "--autodiscover=false", "--write-discovered-repos=", `RENOVATE_REPOSITORIES=["owner/a"]`}; !slices.Equal(argsLog[0], want) {
 		t.Errorf("run 1 args = %v, want %v (the job's own scope)", argsLog[0], want)
 	}
-	if want := []string{"renovate"}; !slices.Equal(argsLog[1], want) {
-		t.Errorf("run 2 args = %v, want %v (unscoped job runs argless)", argsLog[1], want)
+	if want := []string{"renovate", "--redis-url=", "--delete-config-file=false", "--delete-additional-config-file=false", "--write-discovered-repos=" + testOwnWorker().path("run") + "/" + discoveredFile}; !slices.Equal(argsLog[1], want) {
+		t.Errorf("run 2 args = %v, want %v (an unscoped job discovers first)", argsLog[1], want)
+	}
+	if want := []string{"renovate", "--redis-url=", "--delete-config-file=false", "--delete-additional-config-file=false", "--write-discovered-repos=", `RENOVATE_REPOSITORIES=["` + testRepo + `"]`}; !slices.Equal(argsLog[2], want) {
+		t.Errorf("run 3 args = %v, want %v (the discovered repository, with the operator's autodiscover)", argsLog[2], want)
 	}
 }
 
@@ -84,7 +87,7 @@ func TestExecutor_RunsJobsInOrderWithTheirScopes(t *testing.T) {
 // flips healthy on a clean run and unhealthy on a failed one — the executor
 // is the marker's single writer.
 func TestExecutor_MarkerFollowsRunOutcome(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -100,7 +103,7 @@ func TestExecutor_MarkerFollowsRunOutcome(t *testing.T) {
 		t.Errorf("marker absent after a clean run: %v (want healthy)", err)
 	}
 
-	d.newCmd = recordingRunner("false", nil)
+	d.command = recordingRunner("false", nil)
 	if out := submitWait(t, d, newJob("external", nil, nil)); out.OK {
 		t.Fatal("failed run reported ok=true")
 	}
@@ -114,13 +117,13 @@ func TestExecutor_MarkerFollowsRunOutcome(t *testing.T) {
 // errors have lasted 2h, and a good run ends the series. Full passes and scoped
 // runs keep their own series. Serial: swaps slog.Default.
 func TestExecutor_RepositoryErrorsFailOnlyAfterTheGrace(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	rec := capture.Default(t)
 	d, markerPath := newBareDaemon(t, recordingRunner("true", nil))
 	outcome := runComplete
-	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+	d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 		return runResult{outcome: outcome}
-	}
+	})
 	run := func(repos ...string) trigger.Result {
 		t.Helper()
 		j := newJob("external", repos, nil)
@@ -264,7 +267,7 @@ func TestExecutor_FirstFailureIsToleratedHoweverLongItsRunLasted(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			read := logLines(t)
 			d, _ := newBareDaemon(t, recordingRunner("true", nil))
 			d.status.Set(true)
@@ -330,7 +333,7 @@ func TestExecutor_OneLinePerFailedRunAndOneOnRecovery(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			read := logLines(t)
 			d, _ := newBareDaemon(t, recordingRunner("true", nil))
 			c.setup(t, d)
@@ -391,16 +394,16 @@ func TestExecutor_CarriesRunFailureReason(t *testing.T) {
 	}{
 		{name: "nonzero_exit", outcome: runFailed, wantReason: ""},
 		{name: "start_failure", outcome: runStartFailed, wantReason: "failed: renovate could not be started (see the container log stream)"},
-		{name: "timeout", outcome: runTimedOut, wantReason: "failed: run exceeded RUN_TIMEOUT (1h0m0s)"},
+		{name: "timeout", outcome: runTimedOut, wantReason: "failed: run exceeded the per-run cap (15m0s)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			d, _ := newBareDaemon(t, recordingRunner("true", nil))
 			d.timeout = time.Hour
-			d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+			d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 				return runResult{outcome: tt.outcome}
-			}
+			})
 
 			j := newJob("external", nil, nil)
 			d.execute(t.Context(), t.Context().Done(), j)
@@ -417,8 +420,8 @@ func TestExecutor_CarriesRunFailureReason(t *testing.T) {
 }
 
 // TestExecutor_AppModeTimeoutNamesTheLimitThatFired holds a timed-out App-mode
-// run's reason to the limit its timeout came from: the token's 30 minutes less
-// the 2-minute margin, or a RUN_TIMEOUT that ends sooner. Either way the run
+// repository run's reason to the limit its timeout came from: a repository's
+// 15-minute cap, or a RUN_TIMEOUT that ends sooner. Either way the run
 // finished record's result is timed_out. Serial: swaps slog.Default.
 func TestExecutor_AppModeTimeoutNamesTheLimitThatFired(t *testing.T) {
 	tests := []struct {
@@ -426,22 +429,21 @@ func TestExecutor_AppModeTimeoutNamesTheLimitThatFired(t *testing.T) {
 		runTimeout time.Duration
 		wantReason string
 	}{
-		{name: "the token's life", runTimeout: 2 * time.Hour, wantReason: "failed: run exceeded the GitHub App installation token's life (28m0s)"},
+		{name: "the per-run cap", runTimeout: 2 * time.Hour, wantReason: "failed: run exceeded the per-run cap (15m0s)"},
 		{name: "RUN_TIMEOUT", runTimeout: 10 * time.Minute, wantReason: "failed: run exceeded RUN_TIMEOUT (10m0s)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			synctest.Test(t, func(t *testing.T) {
 				read := logLines(t)
-				expiry := time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339)
 				d := appModeDaemon(t, recordingRunner("true", nil), func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, http.StatusCreated, tokenBodyExpiring(expiry))
+					writeJSON(w, http.StatusCreated, tokenBody())
 				})
 				d.timeout = tt.runTimeout
-				d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+				d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 					return runResult{outcome: runTimedOut, exitCode: noExitCode}
-				}
+				})
 
 				j := newJob("interval", nil, nil)
 				d.execute(t.Context(), t.Context().Done(), j)
@@ -465,9 +467,8 @@ func TestExecutor_AppModeTimeoutNamesTheLimitThatFired(t *testing.T) {
 func TestRunPayload_EnvironmentValuesNeverReachDaemonLogs(t *testing.T) {
 	const secret = "test-only-daemon-token-4b87d1"
 	rec := capture.Default(t)
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 
 	runner, awaitEntered, release := gatedRunner(t)
 	sock := testSocketPath(t)
@@ -491,10 +492,8 @@ func TestRunPayload_EnvironmentValuesNeverReachDaemonLogs(t *testing.T) {
 		_, err := os.Stat(sock)
 		return err == nil
 	}, "daemon did not bind the trigger socket")
-	base := t.TempDir()
 	payload := runPayload{Env: []string{
 		"RENOVATE_TOKEN=" + secret,
-		"RENOVATE_BASE_DIR=" + base,
 		"PATH=" + os.Getenv("PATH"),
 	}}
 
@@ -531,10 +530,8 @@ func TestRunPayload_EnvironmentValuesNeverReachDaemonLogs(t *testing.T) {
 		t.Fatalf("write preflight fixture: %v", err)
 	}
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	job := newJob("external", nil, []string{
-		"RENOVATE_TOKEN=" + secret,
-		"RENOVATE_BASE_DIR=" + notDir,
-	})
+	stateRoot = notDir
+	job := newJob("external", nil, []string{"RENOVATE_TOKEN=" + secret})
 	d.execute(t.Context(), t.Context().Done(), job)
 	<-job.Result()
 
@@ -543,55 +540,398 @@ func TestRunPayload_EnvironmentValuesNeverReachDaemonLogs(t *testing.T) {
 	}
 }
 
-// TestExecutor_BaseDirFailureFailsRunAndMarker pins the per-run base-dir
+// TestExecutor_StateDirFailureFailsRunAndHealth pins the per-run state-dir
 // re-verification: a volume that degrades after boot fails the run with an
-// actionable reason, flips the marker unhealthy, and never invokes Renovate.
-func TestExecutor_BaseDirFailureFailsRunAndMarker(t *testing.T) {
+// actionable reason and never invokes Renovate, and the marker, which is not
+// on that volume, goes, so the health subcommand reports unhealthy.
+func TestExecutor_StateDirFailureFailsRunAndHealth(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	t.Setenv("RENOVATE_BASE_DIR", file)
 
 	var argsLog [][]string
 	d, _, _ := newTestDaemon(t, recordingRunner("true", &argsLog))
+	d.status.Set(true)
+	if got := healthSubcommand(t); got != 0 {
+		t.Fatalf("health subcommand before the fault exited %d, want 0", got)
+	}
+	stateRoot = file
 
 	out := submitWait(t, d, newJob("external", nil, nil))
 	if out.OK {
-		t.Error("outcome ok=true with an unwritable base dir, want false")
+		t.Error("outcome ok=true with an unwritable state dir, want false")
 	}
 	if out.Reason == "" {
 		t.Error("outcome carries no reason; the client would report a bare failure")
 	}
 	if len(argsLog) != 0 {
-		t.Error("Renovate was invoked despite the base-dir check failing")
+		t.Error("Renovate was invoked despite the state-dir check failing")
+	}
+	if got := healthSubcommand(t); got != 1 {
+		t.Errorf("health subcommand after the state-dir fault exited %d, want 1", got)
 	}
 }
 
-// TestExecutor_PreflightValidatesForwardedBaseDir pins the per-run preflight
-// against the job's FORWARDED environment: a triggered run whose forwarded
-// RENOVATE_BASE_DIR is unwritable must fail with an actionable reason and
-// never invoke Renovate, even though the daemon's own base dir is writable.
-func TestExecutor_PreflightValidatesForwardedBaseDir(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir()) // the daemon's own dir is writable
-	file := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-		t.Fatalf("setup: %v", err)
+// TestExecutor_HungStateVolumeFinishesTheJob pins the bound on a state volume
+// that stops answering: with an earlier call that never returns, the job still
+// finishes at fsCallBudget, failed, unhealthy and with no stamp written.
+func TestExecutor_HungStateVolumeFinishesTheJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, markerPath := newBareDaemon(t, recordingRunner("true", nil))
+		d.status.Set(true)
+		d.gate.slot <- struct{}{}
+		defer func() { <-d.gate.slot }()
+
+		j := newJob(triggerInterval, nil, nil)
+		start := time.Now()
+		d.execute(context.Background(), t.Context().Done(), j)
+		out := <-j.Result()
+
+		if out.OK {
+			t.Error("outcome ok=true behind a hung state volume, want false")
+		}
+		if got := time.Since(start); got != fsCallBudget {
+			t.Errorf("job finished after %v, want %v", got, fsCallBudget)
+		}
+		if _, err := os.Stat(markerPath); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("health marker after the hung preflight: stat err = %v, want not-exist", err)
+		}
+		if _, err := os.Stat(d.stampPath); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("stamp after the hung preflight: stat err = %v, want not-exist", err)
+		}
+	})
+}
+
+// TestRunDaemon_RefusesARootNotPrivate pins both roots' start checks: a wrong
+// object in either is filesafe's refusal, a runtime root others can reach is
+// drs's own, and a refused runtime directory gets no socket directory, since
+// the check comes before the bind.
+func TestRunDaemon_RefusesARootNotPrivate(t *testing.T) {
+	spoils := []struct {
+		name        string
+		spoil       func(t *testing.T, root *string)
+		want        error
+		runtimeOnly bool
+	}{
+		{"not a directory", func(t *testing.T, root *string) {
+			file := filepath.Join(t.TempDir(), "not-a-dir")
+			if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			*root = file
+		}, filesafe.ErrNotDirectory, false},
+		{"open to the group", func(t *testing.T, root *string) {
+			if err := os.Chmod(*root, 0o770); err != nil {
+				t.Fatal(err)
+			}
+		}, errReachable, true},
+		{"a symlink", func(t *testing.T, root *string) {
+			link := filepath.Join(shortTempDir(t, len("/l/trigger/trigger.sock")), "l")
+			if err := os.Symlink(*root, link); err != nil {
+				t.Fatal(err)
+			}
+			*root = link
+		}, filesafe.ErrSymlinkTarget, false},
+	}
+	for _, r := range []struct {
+		name, hint string
+		root       *string
+	}{{"state", "mount a writable volume", &stateRoot}, {"runtime", "mount a tmpfs", &runtimeRoot}} {
+		for _, s := range spoils {
+			if s.runtimeOnly && r.name != "runtime" {
+				continue
+			}
+			t.Run(r.name+" directory "+s.name, func(t *testing.T) {
+				useRoots(t)
+				clearAppEnv(t)
+				t.Setenv("RUN_INTERVAL", "off")
+				t.Setenv("METRICS_LISTEN_ADDR", "")
+				rec := capture.Default(t)
+				s.spoil(t, r.root)
+				sockDir := filepath.Dir(socketPath())
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+
+				err := runDaemon(ctx, socketPath(), recordingRunner("true", nil))
+
+				if !errors.Is(err, s.want) {
+					t.Errorf("runDaemon() = %v, want %v", err, s.want)
+				}
+				if hint, _ := rec.AttrValueExact(capture.Message(r.name+" directory preflight failed"), "hint"); !strings.Contains(hint, r.hint) {
+					t.Errorf("%s directory refusal hint = %q, want it to mention %q", r.name, hint, r.hint)
+				}
+				if _, err := os.Lstat(sockDir); r.name == "runtime" && err == nil {
+					t.Errorf("socket directory %q created in a refused runtime directory", sockDir)
+				}
+			})
+		}
+	}
+}
+
+// TestRunDaemon_RunsOnAStateRootOthersCanReach pins the state root's rule
+// (the operator's grant is warned about, never refused or changed): the
+// daemon starts healthy, logs one WARN naming what no longer holds, and
+// leaves the mode as it found it.
+func TestRunDaemon_RunsOnAStateRootOthersCanReach(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv("METRICS_LISTEN_ADDR", "")
+	rec := capture.Default(t)
+	if err := os.Chmod(stateRoot, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- runDaemon(ctx, socketPath(), recordingRunner("true", nil)) }()
+	waitFor(t, 5*time.Second, func() bool {
+		_, err := os.Stat(healthMarkerPath())
+		return err == nil
+	}, "the daemon did not start healthy on a state root others can reach")
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("runDaemon() = %v, want nil", err)
 	}
 
-	var argsLog [][]string
-	d, _, _ := newTestDaemon(t, recordingRunner("true", &argsLog))
+	if n := rec.CountExact("state directory reachable by others"); n != 1 {
+		t.Errorf("state root reach warnings = %d, want 1; captured: %v", n, rec.Messages())
+	}
+	if hint, _ := rec.AttrValueExact("state directory reachable by others", "hint"); !strings.Contains(hint, "per-repository isolation does not hold") {
+		t.Errorf("state root reach hint = %q, want it to say per-repository isolation does not hold", hint)
+	}
+	for _, m := range rec.Messages() {
+		if strings.HasPrefix(m, "filesafe:") {
+			t.Errorf("filesafe logged %q beside drs's own warning", m)
+		}
+	}
+	fi, err := os.Stat(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o770 {
+		t.Errorf("state root mode after the start = %v, want 0770 left as found", fi.Mode().Perm())
+	}
+}
 
-	j := newJob("external", nil, []string{"RENOVATE_BASE_DIR=" + file, "PATH=" + os.Getenv("PATH")})
-	out := submitWait(t, d, j)
-	if out.OK {
-		t.Error("outcome ok=true with an unwritable forwarded base dir, want false")
+// TestRunDaemon_HungStateVolumeStopsAtTheDeadline pins the bound on the
+// start: a state volume that never answers stops the daemon at fsCallBudget
+// with the deadline's hint, instead of hanging before it is ready.
+func TestRunDaemon_HungStateVolumeStopsAtTheDeadline(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv("METRICS_LISTEN_ADDR", "")
+	rec := capture.Default(t)
+	orig := ensurePrivateDir
+	t.Cleanup(func() { ensurePrivateDir = orig })
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		hung := stateRoot
+		ensurePrivateDir = func(dir string, opts ...filesafe.PrivateDirOption) (filesafe.PrivateDirResult, error) {
+			if dir == hung {
+				<-release
+			}
+			return orig(dir, opts...)
+		}
+
+		start := time.Now()
+		err := runDaemon(t.Context(), socketPath(), recordingRunner("true", nil))
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("runDaemon() over a hung state volume = %v, want context.DeadlineExceeded", err)
+		}
+		if got := time.Since(start); got != fsCallBudget {
+			t.Errorf("runDaemon() returned after %v, want %v", got, fsCallBudget)
+		}
+	})
+	if hint, _ := rec.AttrValueExact("state directory preflight failed", "hint"); !strings.Contains(hint, "responding") {
+		t.Errorf("hung start hint = %q, want it to point at whether the volume is responding", hint)
 	}
-	if out.Reason == "" {
-		t.Error("outcome carries no reason; the client would report a bare failure")
+}
+
+// holdStateLock takes the state directory's lease as a second daemon would
+// find it held, until t ends.
+func holdStateLock(t *testing.T) {
+	t.Helper()
+	lease, err := filesafe.TryLease(filepath.Join(stateRoot, stateLockName))
+	if err != nil {
+		t.Fatalf("take the state lock: %v", err)
 	}
-	if len(argsLog) != 0 {
-		t.Error("Renovate was invoked despite the forwarded base-dir preflight failing")
+	t.Cleanup(func() { _ = lease.Close() })
+}
+
+// TestRunDaemon_RefusesAStateDirAnotherDaemonHolds pins the state lock: a
+// second daemon on one volume stops before it loads the UID table, naming
+// the other daemon. The table it would load is unreadable, so a lock taken
+// after the load shows as the table's refusal.
+func TestRunDaemon_RefusesAStateDirAnotherDaemonHolds(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv("METRICS_LISTEN_ADDR", "")
+	rec := capture.Default(t)
+	holdStateLock(t)
+	if err := os.WriteFile(uidTablePath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err := runDaemon(ctx, socketPath(), recordingRunner("true", nil))
+
+	if !errors.Is(err, filesafe.ErrLeaseHeld) {
+		t.Errorf("runDaemon() beside a daemon holding the state lock = %v, want filesafe.ErrLeaseHeld", err)
+	}
+	if hint, _ := rec.AttrValueExact("state directory lock refused", "hint"); !strings.Contains(hint, "another drs") {
+		t.Errorf("lock refusal hint = %q, want it to name another drs", hint)
+	}
+	if rec.CountExact("UID table refused") != 0 {
+		t.Error("the UID table was read past a held lock")
+	}
+}
+
+// TestRunDaemon_HoldsTheStateLockForItsLife pins that the lease outlives the
+// start: while the daemon runs a second taker finds it held, and once the
+// daemon stops it is free.
+func TestRunDaemon_HoldsTheStateLockForItsLife(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv("METRICS_LISTEN_ADDR", "")
+	cancel, done, runErr := startDaemonForTest(t, recordingRunner("true", nil))
+	waitFor(t, 5*time.Second, func() bool {
+		_, err := os.Stat(healthMarkerPath())
+		return err == nil
+	}, "daemon did not report healthy")
+	path := filepath.Join(stateRoot, stateLockName)
+
+	if lease, err := filesafe.TryLease(path); !errors.Is(err, filesafe.ErrLeaseHeld) {
+		if lease != nil {
+			_ = lease.Close()
+		}
+		t.Fatalf("TryLease beside a running daemon = %v, want filesafe.ErrLeaseHeld", err)
+	}
+	cancel()
+	awaitDaemonStopped(t, done)
+	if err := *runErr; err != nil {
+		t.Errorf("runDaemon() = %v, want nil", err)
+	}
+	lease, err := filesafe.TryLease(path)
+	if err != nil {
+		t.Fatalf("TryLease after the daemon stopped = %v, want the lease", err)
+	}
+	_ = lease.Close()
+}
+
+// TestLockHint: each lock refusal names its own fix.
+func TestLockHint(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.Join(errors.New("take the lease"), filesafe.ErrLeaseHeld), "another drs"},
+		{errors.Join(errors.New("take the lease"), filesafe.ErrRaced), "replaced"},
+		{errors.New("take the lease: permission denied"), "a regular file it owns"},
+	} {
+		if got := lockHint(tc.err); !strings.Contains(got, tc.want) {
+			t.Errorf("lockHint(%v) = %q, want it to say %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestRunDaemon_PreparesTheRepositoryStateRoot: the start makes the
+// repositories' state root drs's own 0711 folder, and a file in its place
+// stops the start with its own record.
+func TestRunDaemon_PreparesTheRepositoryStateRoot(t *testing.T) {
+	for _, spoiled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "made", true: "a file in its place"}[spoiled], func(t *testing.T) {
+			useRoots(t)
+			clearAppEnv(t)
+			t.Setenv("RUN_INTERVAL", "off")
+			t.Setenv("METRICS_LISTEN_ADDR", "")
+			rec := capture.Default(t)
+			if spoiled {
+				if err := os.WriteFile(repoStateRoot, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cancel, done, runErr := startDaemonForTest(t, recordingRunner("true", nil))
+			if spoiled {
+				awaitDaemonStopped(t, done)
+				if *runErr == nil {
+					t.Error("runDaemon() = nil with a file at the state root, want a refusal")
+				}
+				if hint, _ := rec.AttrValueExact("repository state directory preflight failed", "hint"); !strings.Contains(hint, "0711") {
+					t.Errorf("refusal hint = %q, want it to name the folder drs keeps", hint)
+				}
+				return
+			}
+			waitFor(t, 5*time.Second, func() bool {
+				_, err := os.Stat(healthMarkerPath())
+				return err == nil
+			}, "daemon did not report healthy")
+			cancel()
+			awaitDaemonStopped(t, done)
+			if *runErr != nil {
+				t.Errorf("runDaemon() = %v, want nil", *runErr)
+			}
+			if fi, err := os.Lstat(repoStateRoot); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o711 {
+				t.Errorf("repository state root after the start = %v, %v, want a 0711 folder", fi, err)
+			}
+		})
+	}
+}
+
+// TestRunDaemon_HungStampReadStopsAtTheDeadline pins both start reads of a
+// stamp behind the gate: a stamp that never answers (a FIFO no one writes,
+// whose open blocks) stops the daemon at fsCallBudget, before it is ready. It
+// runs in real time, since synctest never counts a goroutine in a system call
+// as idle.
+func TestRunDaemon_HungStampReadStopsAtTheDeadline(t *testing.T) {
+	for _, name := range []string{stampName, completedStampName} {
+		t.Run(name, func(t *testing.T) {
+			useRoots(t)
+			clearAppEnv(t)
+			t.Setenv("RUN_INTERVAL", "off")
+			t.Setenv("METRICS_LISTEN_ADDR", "")
+			rec := capture.Default(t)
+			fifo := filepath.Join(stateRoot, name)
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			var err error
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				err = runDaemon(t.Context(), socketPath(), recordingRunner("true", nil))
+			}()
+			// Cleanups run last first: the writer frees the blocked read, then
+			// the test waits for runDaemon, whose context is done by then.
+			t.Cleanup(func() { <-finished })
+			t.Cleanup(func() {
+				if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+					_ = w.Close()
+				}
+			})
+
+			start := time.Now()
+			select {
+			case <-finished:
+			case <-time.After(fsCallBudget + 10*time.Second):
+				t.Fatalf("runDaemon() still running %v after a stamp read hung, want it stopped at the gate's deadline", time.Since(start))
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("runDaemon() over a hung %s = %v, want context.DeadlineExceeded", name, err)
+			}
+			if got := time.Since(start); got < fsCallBudget {
+				t.Errorf("runDaemon() returned after %v, before the gate's %v", got, fsCallBudget)
+			}
+			if hint, _ := rec.AttrValueExact("state directory preflight failed", "hint"); !strings.Contains(hint, "responding") {
+				t.Errorf("hung stamp hint = %q, want it to point at whether the volume is responding", hint)
+			}
+		})
 	}
 }
 
@@ -602,7 +942,7 @@ func TestExecutor_PreflightValidatesForwardedBaseDir(t *testing.T) {
 // preflight check, so cancellation after awaitEntered observes an in-flight
 // run.
 func TestExecutor_ShutdownCancelsQueuedButFinishesInFlight(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 
 	runOnce, awaitEntered, release := gatedRunOnce(t)
 	d, cancel, _ := newTestDaemon(t, recordingRunner("true", nil))
@@ -657,10 +997,10 @@ func TestExecutor_ShutdownCancelsQueuedButFinishesInFlight(t *testing.T) {
 
 // TestExecutor_ShutdownDuringPreflightNeverStartsRenovate pins the
 // child-launch boundary guard: a shutdown that lands after dequeue but
-// before the child starts (the base-dir preflight window) cancels the job
+// before the child starts (the state-dir preflight window) cancels the job
 // with the explicit shutdown reason and never starts a fresh Renovate pass.
 func TestExecutor_ShutdownDuringPreflightNeverStartsRenovate(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // shutdown is already signalled when execute reaches the launch boundary
@@ -690,11 +1030,11 @@ func TestExecutor_ShutdownDuringPreflightNeverStartsRenovate(t *testing.T) {
 	}
 }
 
-// TestExecutor_PreflightTimeoutDoesNotClaimBaseDirUnwritable pins what an
+// TestExecutor_PreflightTimeoutDoesNotClaimStateDirUnwritable pins what an
 // operator reads when the preflight reaches the same deadline error as an
 // elapsed probe budget. The hint must not prescribe a writability remedy.
 // Serial: swaps slog.Default.
-func TestExecutor_PreflightTimeoutDoesNotClaimBaseDirUnwritable(t *testing.T) {
+func TestExecutor_PreflightTimeoutDoesNotClaimStateDirUnwritable(t *testing.T) {
 	rec := capture.Default(t)
 	runCtx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
@@ -713,9 +1053,9 @@ func TestExecutor_PreflightTimeoutDoesNotClaimBaseDirUnwritable(t *testing.T) {
 	if strings.Contains(out.Reason, "not writable") {
 		t.Errorf("preflight timeout outcome reason = %q, must not claim a writability verdict", out.Reason)
 	}
-	hint, ok := rec.AttrValueExact("base directory preflight failed", "hint")
+	hint, ok := rec.AttrValueExact("state directory preflight failed", "hint")
 	if !ok {
-		t.Fatal("no \"base directory preflight failed\" record carried a hint attribute")
+		t.Fatal("no \"state directory preflight failed\" record carried a hint attribute")
 	}
 	if strings.Contains(hint, "mount a writable volume") {
 		t.Errorf("preflight timeout hint = %q, must not prescribe mounting a volume: no writability verdict was reached", hint)
@@ -744,7 +1084,7 @@ func TestTick_SkipsWhenQueueRejects(t *testing.T) {
 // first run logs trigger=startup, the next trigger=interval. Not parallel:
 // it swaps the global slog default to capture records.
 func TestStartTicker_FiresStartupThenInterval(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	rec := capture.Default(t)
 
 	d, cancel, execDone := newTestDaemon(t, recordingRunner("true", nil))
@@ -830,11 +1170,10 @@ func TestStartTicker_DisabledInExternalMode(t *testing.T) {
 // composition-root integration test: external mode boots healthy (idle),
 // serves a triggered run over the real socket, and on shutdown removes the
 // socket and the marker. Not parallel: it uses the package-global
-// healthMarkerPath (the real path the health subcommand probes).
+// healthMarkerPath() (the real path the health subcommand probes).
 func TestRunDaemon_ExternalModeBootsHealthyServesAndShutsDownCleanly(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 
 	sock := testSocketPath(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -847,7 +1186,7 @@ func TestRunDaemon_ExternalModeBootsHealthyServesAndShutsDownCleanly(t *testing.
 
 	// External mode boots healthy: poll until the marker appears.
 	waitFor(t, 2*time.Second, func() bool {
-		_, err := os.Stat(healthMarkerPath)
+		_, err := os.Stat(healthMarkerPath())
 		return err == nil
 	}, "daemon did not set the health marker healthy on external-mode boot")
 	// The socket must be live and serving.
@@ -869,7 +1208,7 @@ func TestRunDaemon_ExternalModeBootsHealthyServesAndShutsDownCleanly(t *testing.
 	if runErr != nil {
 		t.Errorf("runDaemon() = %v, want nil", runErr)
 	}
-	if _, err := os.Stat(healthMarkerPath); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(healthMarkerPath()); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("marker not cleaned up on shutdown; stat err = %v, want not-exist", err)
 	}
 	if _, err := os.Stat(sock); !errors.Is(err, fs.ErrNotExist) {
@@ -889,22 +1228,28 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) 
 	}
 }
 
-// startTriggers returns the trigger= attr of each "renovate run starting"
-// record, in capture order — the scheduler is logs-only, so its structured
-// lines are the observable output for cadence assertions.
+// startTriggers returns the trigger= attr of each pass's first run, its
+// discovery run: each "renovate run starting" record naming no repository.
 func startTriggers(rec *capture.Recorder) []string {
 	var out []string
 	for _, r := range rec.Records() {
 		if r.Message != "renovate run starting" {
 			continue
 		}
+		trig, discovery := "", false
 		r.Attrs(func(a slog.Attr) bool {
-			if a.Key == "trigger" {
-				out = append(out, a.Value.String())
-				return false
+			switch a.Key {
+			case "trigger":
+				trig = a.Value.String()
+			case "repos":
+				repos, _ := a.Value.Any().([]string)
+				discovery = len(repos) == 0
 			}
 			return true
 		})
+		if discovery {
+			out = append(out, trig)
+		}
 	}
 	return out
 }
@@ -912,33 +1257,28 @@ func startTriggers(rec *capture.Recorder) []string {
 // TestRunDaemon_BootFailureUpdatesMarkerOnlyAfterAcquiringSocket pins the
 // owner-state boundary: a boot that acquires the socket clears stale health
 // before a later failure, while a refused second daemon leaves the live
-// daemon's marker untouched. Not parallel: it uses healthMarkerPath.
+// daemon's marker untouched. Not parallel: it uses healthMarkerPath().
 func TestRunDaemon_BootFailureUpdatesMarkerOnlyAfterAcquiringSocket(t *testing.T) {
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
-
-	t.Run("unwritable base dir", func(t *testing.T) {
+	t.Run("ops listener fails after the socket bind", func(t *testing.T) {
+		useRoots(t)
 		// A previous life left a healthy marker.
-		if err := os.WriteFile(healthMarkerPath, nil, 0o600); err != nil {
+		if err := os.WriteFile(healthMarkerPath(), nil, 0o600); err != nil {
 			t.Fatalf("setup previous life's marker: %v", err)
 		}
-		file := filepath.Join(t.TempDir(), "not-a-dir")
-		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-			t.Fatalf("setup: %v", err)
-		}
-		t.Setenv("RENOVATE_BASE_DIR", file)
+		t.Setenv("METRICS_LISTEN_ADDR", "not-a-port")
 		sock := testSocketPath(t)
 		if err := runDaemon(t.Context(), sock, recordingRunner("true", nil)); err == nil {
 			t.Fatal("runDaemon() = nil, want error")
 		}
-		if _, err := os.Stat(healthMarkerPath); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(healthMarkerPath()); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("healthy marker survived a failed boot; stat err = %v, want not-exist (a crash-looping boot must never probe healthy)", err)
 		}
 	})
 	t.Run("live_socket_owner", func(t *testing.T) {
-		if err := os.WriteFile(healthMarkerPath, nil, 0o600); err != nil {
+		useRoots(t)
+		if err := os.WriteFile(healthMarkerPath(), nil, 0o600); err != nil {
 			t.Fatalf("setup previous life's marker: %v", err)
 		}
-		t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
 		sock := testSocketPath(t)
 		ln, err := net.Listen("unix", sock)
 		if err != nil {
@@ -949,29 +1289,32 @@ func TestRunDaemon_BootFailureUpdatesMarkerOnlyAfterAcquiringSocket(t *testing.T
 		if err := runDaemon(t.Context(), sock, recordingRunner("true", nil)); err == nil {
 			t.Fatal("runDaemon() = nil, want error")
 		}
-		if _, err := os.Stat(healthMarkerPath); err != nil {
+		if _, err := os.Stat(healthMarkerPath()); err != nil {
 			t.Errorf("live daemon's healthy marker was changed by a refused boot; stat err = %v, want present", err)
 		}
 	})
 }
 
 // TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy: with no last-run
-// record in the base dir the startup run is due, so built-in mode boots
+// record in the state dir the startup run is due, so built-in mode boots
 // unhealthy until that run proves the setup, then flips healthy. The runner
 // holds the startup run open so the boot state is observable without a race.
-// Not parallel: it uses the package-global healthMarkerPath.
+// Not parallel: it uses the package-global stateRoot.
 func TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "6h") // one startup run; no further tick within the test
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
 	var once sync.Once
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		once.Do(func() { close(entered) })
-		<-proceed
-		return newTestCommand(ctx, "true")
+	// The discovery run passes; the repository's run is held, so the marker
+	// is judged while the pass is still running.
+	runner := func(l *launch) []string {
+		if l.report != discoveredFile {
+			once.Do(func() { close(entered) })
+			<-proceed
+		}
+		return []string{"/bin/sh", "-c", discovered(l, "exit 0")}
 	}
 
 	sock := testSocketPath(t)
@@ -990,13 +1333,13 @@ func TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("startup run did not begin")
 	}
-	if _, err := os.Stat(healthMarkerPath); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(healthMarkerPath()); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("marker present before the first run completed; stat err = %v, want not-exist (built-in mode boots unhealthy)", err)
 	}
 	close(proceed) // let the startup run finish
 
 	waitFor(t, 5*time.Second, func() bool {
-		_, err := os.Stat(healthMarkerPath)
+		_, err := os.Stat(healthMarkerPath())
 		return err == nil
 	}, "marker not set healthy after the startup run completed")
 
@@ -1011,22 +1354,22 @@ func TestRunDaemon_BuiltinModeStartsUnhealthyThenFlipsHealthy(t *testing.T) {
 	}
 }
 
-// TestExecutor_HaltsAdmissionAfterSurvivingGroup: once a run reports its
-// process group survived its stop, the executor never starts a queued run
-// (the survivor may still write the base dir), fails that run and every
+// TestExecutor_HaltsAdmissionAfterSurvivingGroup: once a run reports that
+// its processes are not proven gone, the executor never starts a queued run
+// (a survivor may still write the state), fails that run and every
 // queued waiter with the containment reason, leaves health unhealthy and
 // delivers the run's error as the fatal one. The report is injected at the
 // runOnce seam so the queued waiter is in place before the halt.
 func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	invocations := 0
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	d.status.Set(true) // a healthy pre-containment state the halt must clear
-	d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+	d.runOnce = func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 		invocations++
-		return runResult{err: scheduler.ErrGroupSurvived, outcome: runContained}
+		return runResult{err: errNotProvenGone, outcome: runContained}
 	}
 
 	first := newJob("external", nil, nil)
@@ -1059,15 +1402,15 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 		}
 	}
 	if invocations != 1 {
-		t.Errorf("runOnce invoked %d times, want 1: no run may start after a surviving group", invocations)
+		t.Errorf("runOnce invoked %d times, want 1: no run may start after a contained one", invocations)
 	}
 	if d.status.Healthy() {
 		t.Error("health marker healthy after containment loss, want unhealthy")
 	}
 	select {
 	case err := <-d.fatal:
-		if !errors.Is(err, scheduler.ErrGroupSurvived) {
-			t.Errorf("fatal error = %v, want it to match scheduler.ErrGroupSurvived", err)
+		if !errors.Is(err, errNotProvenGone) {
+			t.Errorf("fatal error = %v, want it to match errNotProvenGone", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("fatal containment error not delivered to runDaemon's channel")
@@ -1075,15 +1418,14 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 }
 
 // TestRunDaemon_LateContainmentLossAfterShutdownReturnsError: when shutdown
-// wins daemon.run's select while a run drains, and that run's process group
-// then survives its stop, daemon.run still returns an error matching
-// scheduler.ErrGroupSurvived, so the container restart reaps the tree. A
-// zombie in the run's group outlives the stop. In external mode the marker
-// boots healthy, so BeginDrain flipping it unhealthy is a deterministic
-// post-select signal. Not parallel: it uses the package-global
-// healthMarkerPath.
+// wins daemon.run's select while a run drains, and that run then kills its
+// worker, so its processes are not proven gone, daemon.run still returns an
+// error matching errNotProvenGone, so the container restart ends every
+// process. In external mode the marker boots healthy, so BeginDrain flipping
+// it unhealthy is a deterministic post-select signal. Not parallel: it uses
+// the package-global healthMarkerPath().
 func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
-	runner, leaderPid, release := heldLeaderRunner(t, 0)
+	runner, entered, release := workerKiller(t)
 	d, sock := newContainmentDaemon(t, runner)
 	cancel, runErr := startContainmentDaemon(t, d, sock, release)
 
@@ -1092,46 +1434,45 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 	// itself before starting run, and a connection completed into the listen
 	// backlog is served whenever Serve begins.
 	waitFor(t, 5*time.Second, func() bool {
-		_, err := os.Stat(healthMarkerPath)
+		_, err := os.Stat(healthMarkerPath())
 		return err == nil
 	}, "daemon did not set the health marker healthy on external-mode boot")
 
 	clientDone := make(chan int, 1)
 	go func() { clientDone <- runClient(sock, nil) }()
-	joinZombie(t, leaderPid()) // the triggered run is executing
+	entered() // the triggered run is executing
 
 	cancel() // ordinary shutdown wins the select while the run drains
 	// BeginDrain flips the marker unhealthy (file removed) and runs only
 	// after the select resolved, so marker absence proves ctx.Done won (the
-	// fatal channel was still empty) and the survival below exercises the
+	// fatal channel was still empty) and the loss below exercises the
 	// post-drain fold-in, not the select's own fatal branch.
 	waitFor(t, 5*time.Second, func() bool {
-		_, err := os.Stat(healthMarkerPath)
+		_, err := os.Stat(healthMarkerPath())
 		return errors.Is(err, fs.ErrNotExist)
 	}, "daemon.run did not begin shutdown after cancellation")
-	release() // the draining run now exits, and its group survives the stop
+	release() // the draining run now kills its worker
 
-	if err := runErr(); !errors.Is(err, scheduler.ErrGroupSurvived) {
-		t.Errorf("daemon.run() = %v, want it to match scheduler.ErrGroupSurvived (a late containment loss must still exit non-zero)", err)
+	if err := runErr(); !errors.Is(err, errNotProvenGone) {
+		t.Errorf("daemon.run() = %v, want it to match errNotProvenGone (a late containment loss must still exit non-zero)", err)
 	}
 	select {
 	case code := <-clientDone:
 		if code != 1 {
-			t.Errorf("runClient() = %d, want 1 (the surviving run's waiter gets the containment failure)", code)
+			t.Errorf("runClient() = %d, want 1 (the contained run's waiter gets the containment failure)", code)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("triggered run's client did not exit")
 	}
 }
 
-// TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError: a run whose
-// process group survives its stop with no SIGTERM anywhere shuts the daemon
-// down through daemon.run's fatal branch with an error matching
-// scheduler.ErrGroupSurvived, so main exits non-zero and the container
-// restart reaps the tree. A zombie in the run's group outlives the stop. Not
-// parallel: it uses the package-global healthMarkerPath.
+// TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError: a run that
+// kills its own worker, with no SIGTERM anywhere, shuts the daemon down
+// through daemon.run's fatal branch with an error matching errNotProvenGone,
+// so main exits non-zero and the container restart ends every process. Not
+// parallel: it uses the package-global stateRoot.
 func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
-	runner, leaderPid, release := heldLeaderRunner(t, 0)
+	runner, entered, release := workerKiller(t)
 	d, sock := newContainmentDaemon(t, runner)
 	_, runErr := startContainmentDaemon(t, d, sock, release)
 
@@ -1140,43 +1481,27 @@ func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
 	// whenever Serve begins.
 	clientDone := make(chan int, 1)
 	go func() { clientDone <- runClient(sock, nil) }()
-	joinZombie(t, leaderPid())
+	entered()
 	release()
 
-	if err := runErr(); !errors.Is(err, scheduler.ErrGroupSurvived) {
-		t.Errorf("daemon.run() = %v, want it to match scheduler.ErrGroupSurvived (a mid-operation containment loss must exit non-zero without an external stop)", err)
+	if err := runErr(); !errors.Is(err, errNotProvenGone) {
+		t.Errorf("daemon.run() = %v, want it to match errNotProvenGone (a mid-operation containment loss must exit non-zero without an external stop)", err)
 	}
 	select {
 	case code := <-clientDone:
 		if code != 1 {
-			t.Errorf("runClient() = %d, want 1 (the containment-lost run's trigger must report failure)", code)
+			t.Errorf("runClient() = %d, want 1 (the contained run's trigger must report failure)", code)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("triggered run's client did not exit")
 	}
 }
 
-// newContainmentDaemon builds an external-mode daemon whose runs use runner
-// and whose marker is the package-global healthMarkerPath, with its own
-// listener on the returned socket path.
-func newContainmentDaemon(t *testing.T, runner scheduler.CommandRunner) (*daemon, string) {
+// newContainmentDaemon is newBareDaemon's external-mode daemon whose runs
+// use runner, with a socket path for its own listener.
+func newContainmentDaemon(t *testing.T, runner runCommand) (*daemon, string) {
 	t.Helper()
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
-	d := &daemon{
-		queue:     trigger.NewQueue[runPayload](queueCapacity),
-		status:    health.NewStatus(health.WithMarker(healthMarkerPath)),
-		verifier:  newBaseDirVerifier(),
-		stamp:     scheduler.NewStamp(stampPath()),
-		completed: scheduler.NewStamp(completedStampPath()),
-		metrics:   testMetrics(),
-		newCmd:    runner,
-		runOnce:   runRenovateOnce,
-		now:       time.Now,
-		stampPath: stampPath(),
-		timeout:   time.Minute,
-		fatal:     make(chan error, 1),
-	}
+	d, _ := newBareDaemon(t, runner)
 	return d, testSocketPath(t)
 }
 
@@ -1192,8 +1517,8 @@ func startContainmentDaemon(t *testing.T, d *daemon, sock string, release func()
 		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
-	// Two graces stop a surviving group, so the run reports it within 10s of its exit.
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, lastRun{}) }()
+	// A killed worker's report ends at its death, well inside workerGrace.
 	const stopBound = 30 * time.Second
 	var result error
 	var once sync.Once

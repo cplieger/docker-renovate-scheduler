@@ -47,7 +47,7 @@ groups:
       # runs that keep failing both cross it. The 14h window (50400 seconds,
       # twice the sum of RUN_INTERVAL and RUN_TIMEOUT at the defaults) reads
       # only while the deadline is 0; size it to your own scheduler. The full
-      # scope's last success is read back from RENOVATE_BASE_DIR after a
+      # scope's last success is read back from the state directory after a
       # restart; with none on record the last branch measures the wait from
       # the process start, keeping only the targets that serve
       # renovate_scheduler_build_info, under any scrape job name.

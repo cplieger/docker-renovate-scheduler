@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cplieger/go/measure/v3"
-	"github.com/cplieger/go/scheduler/v3"
 )
 
 const (
@@ -312,8 +310,7 @@ func quotesAName(sel string) bool {
 // before its first sample. It returns each family's label names.
 func exportedFamilies(t *testing.T) map[string][]string {
 	t.Helper()
-	dir := t.TempDir()
-	reg, m := newMetricsRegistry("built-in", "token", scheduler.NewStamp(filepath.Join(dir, "completed")), time.Hour)
+	reg, m := newMetricsRegistry("built-in", "token", runBoot{start: time.Now(), gap: time.Hour})
 	now := time.Now()
 	for _, scope := range runScopes {
 		m.observe(scope, runVerdict{result: resultComplete, ok: true}, time.Second, now, time.Time{})

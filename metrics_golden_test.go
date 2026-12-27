@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +25,9 @@ func TestMetricsPageMatchesGolden(t *testing.T) {
 	t.Cleanup(func() { version = oldVersion })
 
 	at := func(hour, minute int) time.Time { return time.Date(2026, 3, 1, hour, minute, 0, 0, time.UTC) }
-	completed := filepath.Join(t.TempDir(), "completed")
-	seedStamp(t, completed, at(6, 0), "ok")
-	reg, m := newMetricsRegistry("built-in", "app", scheduler.NewStamp(completed), 13*time.Hour)
+	reg, m := newMetricsRegistry("built-in", "app", runBoot{
+		start: time.Now(), last: scheduler.RunRecord{Time: at(6, 0), OK: true}, known: true, gap: 13 * time.Hour,
+	})
 
 	m.observe(scopeFull, runVerdict{result: resultAborted, exitCode: -1}, 270500*time.Millisecond, at(12, 0), time.Time{})
 	m.observe(scopeScoped, runVerdict{result: resultComplete, ok: true}, 17*time.Minute, at(13, 0), time.Time{})

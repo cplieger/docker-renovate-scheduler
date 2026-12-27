@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,16 +68,15 @@ func seriesKey(name string, labels ...string) string {
 }
 
 // daemonEnv sets the environment runDaemon reads to an external-mode daemon
-// with token auth on a fresh base dir.
+// with token auth on a fresh state dir.
 func daemonEnv(t *testing.T, metricsAddr string) {
 	t.Helper()
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
 	t.Setenv("METRICS_LISTEN_ADDR", metricsAddr)
 	for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
 		t.Setenv(k, "")
 	}
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 }
 
 // startDaemon runs runDaemon until the test ends and waits until its trigger
@@ -255,7 +253,7 @@ func TestDaemonRefusesAMetricsAddressItCannotBind(t *testing.T) {
 			if naming != 1 {
 				t.Errorf("ERROR lines naming METRICS_LISTEN_ADDR = %d, want 1:\n%s", naming, strings.Join(read(), "\n"))
 			}
-			if _, err := os.Stat(healthMarkerPath); !errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Stat(healthMarkerPath()); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("health marker after a refused start: stat err = %v, want not-exist (unhealthy)", err)
 			}
 		})
@@ -381,7 +379,7 @@ func TestRunSetsEverySeriesToItsRecord(t *testing.T) {
 			continue
 		}
 		t.Run(p.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			d, _ := newBareDaemon(t, recordingRunner("true", nil))
 			reg := measure.NewRegistry(metricsPrefix)
 			booted := time.Now().Add(-time.Minute)
@@ -533,7 +531,7 @@ func sampleValue(t *testing.T, body, name string) float64 {
 // app's targets whatever their scrape job is named: one line at 1, labelled
 // with the stamped version.
 func TestMetricsPageServesBuildInfo(t *testing.T) {
-	reg, _ := newMetricsRegistry("built-in", "token", scheduler.NewStamp(filepath.Join(t.TempDir(), "completed")), time.Hour)
+	reg, _ := newMetricsRegistry("built-in", "token", runBoot{start: time.Now(), gap: time.Hour})
 	rec := httptest.NewRecorder()
 	reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
 	var lines []string
@@ -593,7 +591,7 @@ func TestRestartSeedsLastSuccessFromTheLastCompleteFullRun(t *testing.T) {
 	} {
 		runOn(t, d, &p)
 		d.queue = trigger.NewQueue[runPayload](queueCapacity)
-		d.newCmd = recordingRunner("true", nil)
+		d.command = recordingRunner("true", nil)
 	}
 	rec, known := scheduler.NewStamp(completedStampPath()).Last()
 	if !known || !rec.OK {
@@ -618,7 +616,7 @@ func TestRestartSeedsLastSuccessFromTheLastCompleteFullRun(t *testing.T) {
 // seeded counters and failure clocks but no per-run series; a scope's first
 // run adds that scope's per-run series and no other scope's.
 func TestPerRunSeriesAppearAtTheFirstRun(t *testing.T) {
-	reg, m := newMetricsRegistry("built-in", "app", scheduler.NewStamp(filepath.Join(t.TempDir(), "completed")), 0)
+	reg, m := newMetricsRegistry("built-in", "app", runBoot{start: time.Now()})
 	page := func() string {
 		rec := httptest.NewRecorder()
 		reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/health/v2"
 )
 
@@ -18,15 +19,29 @@ func main() {
 
 	switch cmd {
 	case "health":
-		health.RunProbe(healthMarkerPath, health.WithMaxAge(probeLease()))
+		// Another UID that could write the marker's directory could plant a
+		// healthy verdict there.
+		reach, err := filesafe.CheckDataDir(runtimeRoot)
+		if err == nil {
+			err = refuseReach(reach)
+		}
+		if err != nil {
+			slog.Error("health marker directory refused", "path", runtimeRoot, "error", err)
+			os.Exit(1)
+		}
+		health.RunProbe(healthMarkerPath(), health.WithMaxAge(probeLease()))
 	case "daemon":
-		if err := runDaemon(context.Background(), socketPath, defaultCommandRunner); err != nil {
+		if err := runDaemon(context.Background(), socketPath(), renovateCommand); err != nil {
 			os.Exit(1)
 		}
 	case "run":
-		os.Exit(runClient(socketPath, os.Args[2:]))
+		os.Exit(runClient(socketPath(), os.Args[2:]))
+	case "clean":
+		os.Exit(cleanOwnState(os.Args[2:]))
+	case "worker":
+		os.Exit(runWorker(os.Args[2:]))
 	default:
-		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health")
+		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health, clean, worker")
 		os.Exit(2)
 	}
 }

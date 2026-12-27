@@ -1061,6 +1061,16 @@
                                 "index": 9,
                                 "text": "Process left running",
                                 "color": "red"
+                              },
+                              "discovery_failed": {
+                                "index": 10,
+                                "text": "Discovery failed",
+                                "color": "red"
+                              },
+                              "discovery_empty": {
+                                "index": 11,
+                                "text": "Nothing to run",
+                                "color": "yellow"
                               }
                             }
                           }
@@ -1164,7 +1174,7 @@
                         "name": "${datasource}"
                       },
                       "spec": {
-                        "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(round(sum by (scope, result) (((renovate_scheduler_runs_total{instance=\"$instance\"} - renovate_scheduler_runs_total{instance=\"$instance\"} offset $__interval) unless on (instance) ((process_start_time_seconds{instance=\"$instance\"} != process_start_time_seconds{instance=\"$instance\"} offset $__interval) or (process_start_time_seconds{instance=\"$instance\"} > time() - ${__interval_ms} / 1000))) or (renovate_scheduler_runs_total{instance=\"$instance\"} and on (instance) ((process_start_time_seconds{instance=\"$instance\"} != process_start_time_seconds{instance=\"$instance\"} offset $__interval) or (process_start_time_seconds{instance=\"$instance\"} > time() - ${__interval_ms} / 1000))) or (renovate_scheduler_runs_total{instance=\"$instance\"} - min_over_time(renovate_scheduler_runs_total{instance=\"$instance\"}[$__interval])))) > 0, \"scope\", \"Full\", \"scope\", \"full\"), \"scope\", \"Scoped\", \"scope\", \"scoped\"), \"result\", \"Complete\", \"result\", \"complete\"), \"result\", \"Failed\", \"result\", \"failed\"), \"result\", \"Aborted\", \"result\", \"aborted\"), \"result\", \"Timed out\", \"result\", \"timed_out\"), \"result\", \"Did not start\", \"result\", \"start_failed\"), \"result\", \"Repository error\", \"result\", \"repository_error\"), \"result\", \"Token unavailable\", \"result\", \"token_unavailable\"), \"result\", \"Token request failed\", \"result\", \"token_failed\"), \"result\", \"Base folder check failed\", \"result\", \"preflight_failed\"), \"result\", \"Process left running\", \"result\", \"contained\")",
+                        "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(round(sum by (scope, result) (((renovate_scheduler_runs_total{instance=\"$instance\"} - renovate_scheduler_runs_total{instance=\"$instance\"} offset $__interval) unless on (instance) ((process_start_time_seconds{instance=\"$instance\"} != process_start_time_seconds{instance=\"$instance\"} offset $__interval) or (process_start_time_seconds{instance=\"$instance\"} > time() - ${__interval_ms} / 1000))) or (renovate_scheduler_runs_total{instance=\"$instance\"} and on (instance) ((process_start_time_seconds{instance=\"$instance\"} != process_start_time_seconds{instance=\"$instance\"} offset $__interval) or (process_start_time_seconds{instance=\"$instance\"} > time() - ${__interval_ms} / 1000))) or (renovate_scheduler_runs_total{instance=\"$instance\"} - min_over_time(renovate_scheduler_runs_total{instance=\"$instance\"}[$__interval])))) > 0, \"scope\", \"Full\", \"scope\", \"full\"), \"scope\", \"Scoped\", \"scope\", \"scoped\"), \"result\", \"Complete\", \"result\", \"complete\"), \"result\", \"Failed\", \"result\", \"failed\"), \"result\", \"Aborted\", \"result\", \"aborted\"), \"result\", \"Timed out\", \"result\", \"timed_out\"), \"result\", \"Did not start\", \"result\", \"start_failed\"), \"result\", \"Repository error\", \"result\", \"repository_error\"), \"result\", \"Token unavailable\", \"result\", \"token_unavailable\"), \"result\", \"Token request failed\", \"result\", \"token_failed\"), \"result\", \"Base folder check failed\", \"result\", \"preflight_failed\"), \"result\", \"Process left running\", \"result\", \"contained\"), \"result\", \"Discovery failed\", \"result\", \"discovery_failed\"), \"result\", \"Nothing to run\", \"result\", \"discovery_empty\")",
                         "legendFormat": "{{scope}}: {{result}}",
                         "range": true,
                         "instant": false

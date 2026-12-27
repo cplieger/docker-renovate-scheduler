@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/cplieger/go/apptest/alertrules"
 	"github.com/cplieger/go/measure/v3"
-	"github.com/cplieger/go/scheduler/v3"
 )
 
 var ageSecondsRe = regexp.MustCompile(`time\(\)\s*-[^>]*>\s*(\d+)`)
@@ -31,7 +29,7 @@ func ruleExprs(t *testing.T, path string) map[string]string {
 func TestPromQLRules(t *testing.T) {
 	alertrules.CheckPromQL(t, "alerts", alertrules.PromQL{
 		Build: func(t testing.TB, _ alertrules.ConditionRead) *measure.Registry {
-			reg, _ := newMetricsRegistry("built-in", "token", scheduler.NewStamp(filepath.Join(t.TempDir(), "completed")), time.Hour)
+			reg, _ := newMetricsRegistry("built-in", "token", runBoot{start: time.Now(), gap: time.Hour})
 			return reg
 		},
 		Released: map[string]string{"RenovateDown": "", "RenovateRunFailed": "", "RenovateNoRecentRun": ""},

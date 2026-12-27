@@ -40,14 +40,40 @@ const (
 	// ending within two minutes.
 	tokenMintBudget  = 2 * time.Minute
 	tokenMintRetries = 3
-	// tokenExpiryMargin is how long before its token's expiry a run is stopped.
-	tokenExpiryMargin = 2 * time.Minute
-	// installationTokenLife is GitHub's documented token life. Measured on the
-	// host's clock it bounds expires_at, which is on GitHub's, so a host clock
-	// behind GitHub's cannot stretch a run past its token:
+	// installationTokenLife is GitHub's documented token life, which drs
+	// counts from the request on its own clock, so no clock skew stretches a
+	// run past its token:
 	// https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app
 	installationTokenLife = time.Hour
+	// revokeBudget bounds the revoke of a run's token at the run's end.
+	revokeBudget = 10 * time.Second
 )
+
+// renovatePermissions are the repository permissions Renovate's GitHub App
+// documentation lists, all a run's token asks for:
+// https://github.com/renovatebot/renovate/blob/45.41.3/lib/modules/platform/github/readme.md#running-as-a-github-app
+var renovatePermissions = map[string]string{
+	"administration": permRead, "checks": permWrite, "contents": permWrite, "issues": permWrite, "merge_queues": permWrite,
+	"metadata": permRead, "pull_requests": permWrite, "statuses": permWrite, "vulnerability_alerts": permRead, "workflows": permWrite,
+}
+
+const (
+	permRead  = "read"
+	permWrite = "write"
+)
+
+// runGrant is what a run's token may do: renovatePermissions over the
+// repositories ids names, or over the whole installation when it names none.
+func runGrant(ids ...int64) creds.AppGrant {
+	return creds.AppGrant{Permissions: renovatePermissions, RepositoryIDs: ids}
+}
+
+// discoveryGrant is what the listing token may do: read the metadata of
+// every repository of the installation, which the discovery run and the
+// installation's repository list need, and nothing else.
+func discoveryGrant() creds.AppGrant {
+	return creds.AppGrant{Permissions: map[string]string{"metadata": permRead}}
+}
 
 // appConfig is the validated GitHub App configuration. A nil *appConfig means
 // the App settings are absent and Renovate uses its own token.
@@ -59,9 +85,7 @@ type appConfig struct {
 }
 
 // appConfigured reports whether any GitHub App setting is set, the test
-// loadAppConfig makes before it validates them. The health probe uses it to
-// size the lease without reading the key: a set but invalid configuration
-// stops the daemon before it writes a health file.
+// loadAppConfig makes before it validates them.
 func appConfigured() bool {
 	return strings.TrimSpace(envx.String(envx.K(envAppID))) != "" ||
 		strings.TrimSpace(envx.String(envx.K(envAppInstallationID))) != "" ||
@@ -100,6 +124,12 @@ func loadAppConfig(ctx context.Context) (*appConfig, error) {
 	case strings.ContainsAny(keyPath, "\r\n") || strings.Contains(keyPath, "-----BEGIN"):
 		return nil, fmt.Errorf("%s holds key material, not a path: put the key in a file and set %s to that file's path", envAppKeyFile, envAppKeyFile)
 	}
+	return newAppConfig(ctx, appID, int64(instID))
+}
+
+// newAppConfig reads the key and the proxy the token requests take, once the
+// settings are whole.
+func newAppConfig(ctx context.Context, appID int, installationID int64) (*appConfig, error) {
 	// envAppKeyFile is envAppKeyInline's _FILE companion, which SecretFilePath
 	// resolves: a blank, unclean or ".." path is refused, naming the setting.
 	path, _, err := envx.SecretFilePath(envx.K(envAppKeyInline))
@@ -114,7 +144,7 @@ func loadAppConfig(ctx context.Context) (*appConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &appConfig{key: key, proxy: proxy, appID: appID, installationID: int64(instID)}, nil
+	return &appConfig{key: key, proxy: proxy, appID: appID, installationID: installationID}, nil
 }
 
 // githubAPIProxy is the proxy the token requests leave through, zero for a
@@ -224,19 +254,24 @@ func readAppKey(ctx context.Context, path string, appID int) (*creds.AppKey, err
 	return key, nil
 }
 
-// newAppSource builds the token source of app's installation on github.com,
-// asking for the installation's full grant, since Renovate needs whatever the
-// App holds. opts follow appSourceOptions, so they win.
-func newAppSource(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, error) {
+// newAppSource builds a token source of app's installation on github.com
+// whose tokens carry grant. opts follow appSourceOptions, so they win.
+func newAppSource(app *appConfig, grant creds.AppGrant, opts ...forgeapi.Option) (*creds.AppSource, error) {
 	install := creds.OnlyInstallation()
 	if app.installationID != 0 {
 		install = creds.InstallationByID(app.installationID)
 	}
-	return creds.NewAppSource(forgeapi.Connection{
-		Family: forgeapi.FamilyGitHub, WebBaseURL: githubWebBase, Proxy: app.proxy.url, ProxyUsername: app.proxy.username, ProxyPassword: app.proxy.password,
-	}, app.key,
-		creds.AppSourceConfig{Installation: install, Grant: creds.FullGrant()},
+	return creds.NewAppSource(appConnection(app), app.key,
+		creds.AppSourceConfig{Installation: install, Grant: grant},
 		slices.Concat(appSourceOptions(), opts)...)
+}
+
+// appConnection is github.com through app's proxy, as the token requests
+// and the installation's repository list reach it.
+func appConnection(app *appConfig) forgeapi.Connection {
+	return forgeapi.Connection{
+		Family: forgeapi.FamilyGitHub, WebBaseURL: githubWebBase, Proxy: app.proxy.url, ProxyUsername: app.proxy.username, ProxyPassword: app.proxy.password,
+	}
 }
 
 // appSourceOptions is the scheduler's mint budget. A proxy on a private
@@ -281,30 +316,10 @@ func mintHint(err error) string {
 		return "check " + envAppID + " and that the private key belongs to that App"
 	case fe != nil && fe.Kind == forgeapi.KindNotFound:
 		return "check " + envAppInstallationID + " and that the App is installed"
+	case fe != nil && fe.Kind == forgeapi.KindUpstream:
+		return "check that the App grants Renovate's documented permissions; see docs/configuration.md, 'GitHub App authentication'"
 	}
 	return "see docs/configuration.md, 'GitHub App authentication'"
-}
-
-// runTimeoutFor caps runTimeout so a run started now stops
-// tokenExpiryMargin before its token's expiry: Renovate reads its token once
-// at start, so a run cannot switch to a fresh one. It fails where the token
-// leaves no time for a run.
-func runTimeoutFor(runTimeout time.Duration, expiry time.Time) (time.Duration, error) {
-	left := time.Until(expiry)
-	if left < tokenExpiryMargin+time.Second {
-		return 0, fmt.Errorf("the installation token expires at %s, under %s from now, so no run fits before it",
-			expiry.UTC().Format(time.RFC3339), tokenExpiryMargin+time.Second)
-	}
-	return min(runTimeout, (left - tokenExpiryMargin).Truncate(time.Second)), nil
-}
-
-// withRenovateToken appends the minted token after env so os/exec's
-// last-duplicate-wins dedup lets it replace any forwarded RENOVATE_TOKEN.
-func withRenovateToken(env []string, token string) []string {
-	if env == nil {
-		env = os.Environ()
-	}
-	return slices.Concat(env, []string{"RENOVATE_TOKEN=" + token})
 }
 
 // logAuthMode records at start which credential Renovate runs with. It omits

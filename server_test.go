@@ -3,23 +3,24 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cplieger/go/ownersock"
-	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx/capture"
 )
 
 // startTestServer wires a queue + executor + trigger server on a temp socket
 // and returns the socket path. Everything is torn down via t.Cleanup.
-func startTestServer(t *testing.T, runner scheduler.CommandRunner) string {
+func startTestServer(t *testing.T, runner runCommand) string {
 	t.Helper()
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	sock := testSocketPath(t)
 
 	// context.Background() (not t.Context()): this ctx is cancelled by t.Cleanup below, and t.Context() is already cancelled before cleanups run.
@@ -78,21 +79,20 @@ func nextEvent(t *testing.T, dec *json.Decoder) trigger.Event {
 	}
 }
 
-// TestServer_ForwardsScopeAndEnvironmentToTheRun is the rewrite's core
-// regression test: the request's repos become the run's positional args and
-// the request's env becomes the child's environment — the two things the old
-// cross-process design could lose (scope) or not replay at all (env).
+// TestServer_ForwardsScopeAndEnvironmentToTheRun: the request's repos reach
+// the run in its RENOVATE_REPOSITORIES alone, never on its command line, and
+// the request's env reaches the child's environment.
 func TestServer_ForwardsScopeAndEnvironmentToTheRun(t *testing.T) {
 	var argsLog [][]string
-	runner := func(ctx context.Context, _ string, args ...string) *scheduler.Command {
-		argsLog = append(argsLog, append([]string(nil), args...))
-		return newTestCommand(ctx, "sh", "-c", `[ "$RENOVATE_TEST_MARKER" = "from-client" ]`)
+	runner := func(l *launch) []string {
+		argsLog = append(argsLog, l.args)
+		return []string{"/bin/sh", "-c", reported(l, `[ "$RENOVATE_TEST_MARKER" = "from-client" ] && [ "$RENOVATE_REPOSITORIES" = '["owner/repo"]' ]`)}
 	}
 	sock := startTestServer(t, runner)
 
 	dec := rawRequest(t, sock, runPayload{
 		Repos: []string{"owner/repo"},
-		Env:   []string{"RENOVATE_TEST_MARKER=from-client", "RENOVATE_BASE_DIR=" + t.TempDir(), "PATH=" + os.Getenv("PATH")},
+		Env:   []string{"RENOVATE_TEST_MARKER=from-client", "PATH=" + os.Getenv("PATH")},
 	})
 	var final trigger.Event
 	for {
@@ -103,16 +103,16 @@ func TestServer_ForwardsScopeAndEnvironmentToTheRun(t *testing.T) {
 		}
 	}
 	if !final.OK {
-		t.Error("done ok=false: the forwarded environment did not reach the child (the shell assertion failed)")
+		t.Error("done ok=false: the child did not get the forwarded environment and the request's repository (the shell assertion failed)")
 	}
-	if len(argsLog) != 1 || !strings.Contains(strings.Join(argsLog[0], " "), "owner/repo") {
-		t.Errorf("run args = %v, want the request's positional repo", argsLog)
+	if want := []string{"renovate", "--redis-url=", "--delete-config-file=false", "--delete-additional-config-file=false", "--autodiscover=false", "--write-discovered-repos="}; len(argsLog) != 1 || !slices.Equal(argsLog[0], want) {
+		t.Errorf("runs' arguments = %q, want one run with %q", argsLog, want)
 	}
 }
 
 // The in-flight run blocks at runOnce, so shutdown drains it and cancels the queued request.
 func TestServer_ShutdownCancelsQueuedRequestWithExplicitResult(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	sock := testSocketPath(t)
 
 	runOnce, awaitEntered, release := gatedRunOnce(t)
@@ -120,11 +120,15 @@ func TestServer_ShutdownCancelsQueuedRequestWithExplicitResult(t *testing.T) {
 	// context.Background() (not t.Context()): this ctx is cancelled by t.Cleanup below, and t.Context() is already cancelled before cleanups run.
 	ctx, cancel := context.WithCancel(context.Background())
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	// Read inflightCtx only after execDone closes.
-	var inflightCtx context.Context
-	d.runOnce = func(runCtx context.Context, timeout time.Duration, trig string, p runPayload, newCmd scheduler.CommandRunner) runResult {
-		inflightCtx = runCtx
-		return runOnce(runCtx, timeout, trig, p, newCmd)
+	// Read inflightErr only after execDone closes: the in-flight run's
+	// context error as its run returns, after shutdown began.
+	var inflightErr error
+	d.runOnce = func(runCtx context.Context, timeout time.Duration, trig string, l *launch, command runCommand) runResult {
+		res := runOnce(runCtx, timeout, trig, l, command)
+		if l.report != discoveredFile {
+			inflightErr = runCtx.Err()
+		}
+		return res
 	}
 	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
 	if err != nil {
@@ -195,7 +199,7 @@ func TestServer_ShutdownCancelsQueuedRequestWithExplicitResult(t *testing.T) {
 	<-execDone
 	<-served
 	// A drained run's context must outlive shutdown.
-	if err := inflightCtx.Err(); err != nil {
+	if err := inflightErr; err != nil {
 		t.Errorf("in-flight run context Err() = %v, want nil: the executor must hand the run a context shutdown cannot cancel", err)
 	}
 }
@@ -207,11 +211,10 @@ func TestServer_ShutdownCancelsQueuedRequestWithExplicitResult(t *testing.T) {
 // wire event is a done with ok=false and a non-empty reason — instead of
 // queueing unboundedly or hanging. This is also the only test that exercises
 // runDaemon's OnRejected wiring. Not parallel: it uses the package-global
-// healthMarkerPath.
+// healthMarkerPath().
 func TestRunDaemon_FullQueueRejectsTriggerImmediately(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 	// Restore the handler only after the daemon's later cleanup has joined it.
 	rec := capture.Default(t)
 
@@ -264,7 +267,7 @@ func TestRunDaemon_FullQueueRejectsTriggerImmediately(t *testing.T) {
 	}
 
 	// Only the hook's warning carries the rejected repository scope.
-	warning := requireSingleWarning(t, rec, "trigger request rejected")
+	warning := requireSingle(t, rec, slog.LevelWarn, "trigger request rejected")
 	if got := requireRecordAttr(t, warning, "repos").String(); !strings.Contains(got, "owner/overflow") {
 		t.Errorf("rejection warning repos = %q, want the rejected request's scope", got)
 	}

@@ -1,29 +1,27 @@
 // Example Renovate self-hosted bot configuration.
 //
-// This file holds Renovate's own settings. The scheduler's settings are
-// RUN_INTERVAL, RUN_TIMEOUT and LOG_LEVEL, set in the environment. The
-// scheduler checks before each run that RENOVATE_BASE_DIR is writable. That
-// check does not see a `baseDir` set in this file. The scheduler also reads
-// HOME and RENOVATE_CUSTOM_ENV_VARIABLES to warn when a non-default user cannot
-// write the tool caches.
+// This file holds Renovate's own settings. The scheduler's settings
+// (RUN_INTERVAL, RUN_TIMEOUT, LOG_LEVEL and the GITHUB_APP_* variables) are
+// set in the environment. Mount this file read-only at
+// /usr/src/app/config.js. Every option is documented at
+// https://docs.renovatebot.com/self-hosted-configuration/
 //
-// Mount this file at /usr/src/app/config.js, or point RENOVATE_CONFIG_FILE at
-// it, if you prefer a file to RENOVATE_* environment variables. Every option is
-// documented at https://docs.renovatebot.com/self-hosted-configuration/
-//
-// Keep secrets such as tokens in the environment and out of this file.
+// Non-secret settings only: every repository's run reads this file, and
+// Renovate runs each repository's own code. With a GitHub App the scheduler
+// gives each repository's run a token for that repository alone. A
+// credential the runs need, such as a private registry's, goes in a
+// variable that RUN_KEEP_ENV lists, and every repository's run can read
+// that variable too. A setting this file cannot hold, such as LOG_FORMAT
+// or a RENOVATE_X_* experimental one, goes in such a variable as well.
 
 module.exports = {
   platform: 'github',
-  token: process.env.RENOVATE_TOKEN,
-  // Silences the warning Renovate logs when no github.com token is set. It
-  // supplies no token. Set RENOVATE_GITHUB_COM_TOKEN in the environment for
-  // changelog lookups and to avoid github.com API rate limits.
-  githubTokenWarn: false,
 
-  // Which repositories to process. Keep one of these three lines:
+  // Which repositories to process: every repository the token can reach,
+  // optionally narrowed by autodiscoverFilter,
   autodiscover: true,
   // autodiscoverFilter: ['cplieger/*'],
+  // or, in place of autodiscover, a fixed list:
   // repositories: ['owner/repo', 'cplieger/docker-renovate-scheduler'],
 
   // Onboarding behaviour for a self-hosted org bot.
@@ -32,9 +30,5 @@ module.exports = {
     extends: ['config:recommended'],
   },
 
-  // Resident-container performance: keep repo data and the extraction cache
-  // between runs so each run does a git fetch rather than a fresh clone. The
-  // scheduler image sets RENOVATE_BASE_DIR=/data; persist that volume.
-  persistRepoData: true,
   repositoryCache: 'enabled',
 };

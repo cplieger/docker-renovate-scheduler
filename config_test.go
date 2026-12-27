@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -124,120 +125,180 @@ func TestLoadRunTimeout_MalformedValueNeverReachesTheLog(t *testing.T) {
 	assertCanaryRedacted(t, read(), "RUN_TIMEOUT")
 }
 
-func TestBaseDir(t *testing.T) {
-	t.Run("default when unset", func(t *testing.T) {
-		t.Setenv("RENOVATE_BASE_DIR", "")
-		if got := baseDir(); got != defaultBaseDir {
-			t.Errorf("baseDir() = %q, want %q", got, defaultBaseDir)
-		}
-	})
-	t.Run("honours env", func(t *testing.T) {
-		t.Setenv("RENOVATE_BASE_DIR", "/data")
-		if got := baseDir(); got != "/data" {
-			t.Errorf("baseDir() = %q, want /data", got)
-		}
-	})
-}
-
-func TestBaseDirForEnv(t *testing.T) {
-	tests := []struct {
-		name string
-		env  []string
-		want string
-	}{
-		{"nil env uses the daemon's own base dir", nil, "/daemon-dir"},
-		{"forwarded env with the key uses its value", []string{"RENOVATE_BASE_DIR=/from-client"}, "/from-client"},
-		{"forwarded env without the key uses the default, not the daemon's", []string{"PATH=/usr/bin"}, defaultBaseDir},
-		{"empty value falls back to the default", []string{"RENOVATE_BASE_DIR="}, defaultBaseDir},
-		{"duplicate keys: last value wins (exec semantics)", []string{"RENOVATE_BASE_DIR=/first", "RENOVATE_BASE_DIR=/second"}, "/second"},
-		{"malformed entry without '=' is skipped", []string{"RENOVATE_BASE_DIR", "PATH=/usr/bin"}, defaultBaseDir},
-		{"empty non-nil env uses the default", []string{}, defaultBaseDir},
+// TestStatePaths pins the layout: the stamps and the repositories' state on
+// the state volume, the marker and the socket in the runtime directory, where
+// no fault of that volume reaches them.
+func TestStatePaths(t *testing.T) {
+	if prodStateRoot != "/data/drs" || prodRuntimeRoot != "/run/drs" || prodRepoStateRoot != "/data/state" {
+		t.Errorf("roots = %q, %q and %q, want /data/drs, /run/drs and /data/state", prodStateRoot, prodRuntimeRoot, prodRepoStateRoot)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", "/daemon-dir")
-			if got := baseDirForEnv(tt.env); got != tt.want {
-				t.Errorf("baseDirForEnv(%v) = %q, want %q", tt.env, got, tt.want)
-			}
-		})
+	state := useRoots(t)
+	for name, tc := range map[string]struct{ got, want string }{
+		"stamp":     {stampPath(), filepath.Join(state, "last-run")},
+		"completed": {completedStampPath(), filepath.Join(state, "last-complete")},
+		"marker":    {healthMarkerPath(), filepath.Join(runtimeRoot, "healthy")},
+		"socket":    {socketPath(), filepath.Join(runtimeRoot, "trigger", "trigger.sock")},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s path = %q, want %q", name, tc.got, tc.want)
+		}
 	}
 }
 
-func TestStampPath(t *testing.T) {
-	t.Run("derives from the default base dir when unset", func(t *testing.T) {
-		t.Setenv("RENOVATE_BASE_DIR", "")
-		if got, want := stampPath(), filepath.Join(defaultBaseDir, stampName); got != want {
-			t.Errorf("stampPath() = %q, want %q", got, want)
-		}
-	})
-	t.Run("follows the daemon's RENOVATE_BASE_DIR", func(t *testing.T) {
-		t.Setenv("RENOVATE_BASE_DIR", "/data")
-		if got, want := stampPath(), filepath.Join("/data", stampName); got != want {
-			t.Errorf("stampPath() = %q, want %q", got, want)
-		}
-	})
+// A stamp a trigger's RENOVATE_BASE_DIR names is never read: the base directory
+// is the run's to write.
+func TestStampPath_IgnoresRenovateBaseDir(t *testing.T) {
+	root := useRoots(t)
+	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	if got, want := stampPath(), filepath.Join(root, stampName); got != want {
+		t.Errorf("stampPath() = %q, want %q", got, want)
+	}
 }
 
-func TestVerifyBaseDir(t *testing.T) {
-	t.Run("creates and verifies a writable dir", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "renovate-data")
-		t.Setenv("RENOVATE_BASE_DIR", dir)
-		if err := newBaseDirVerifier().verify(t.Context()); err != nil {
+func TestVerifyStateDir(t *testing.T) {
+	t.Run("verifies a writable dir", func(t *testing.T) {
+		useRoots(t)
+		if err := newFSGate().verify(t.Context()); err != nil {
 			t.Fatalf("verify() = %v, want nil", err)
-		}
-		if _, err := os.Stat(dir); err != nil {
-			t.Errorf("base dir not created: %v", err)
 		}
 	})
 	t.Run("fails when the path is a regular file", func(t *testing.T) {
+		useRoots(t)
 		file := filepath.Join(t.TempDir(), "not-a-dir")
 		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
-		t.Setenv("RENOVATE_BASE_DIR", file)
-		if err := newBaseDirVerifier().verify(t.Context()); err == nil {
-			t.Error("verify() = nil, want error when base dir is a file")
+		stateRoot = file
+		if err := newFSGate().verify(t.Context()); err == nil {
+			t.Error("verify() = nil, want error when the state dir is a file")
+		}
+	})
+	t.Run("leaves a missing dir missing", func(t *testing.T) {
+		useRoots(t)
+		stateRoot = filepath.Join(t.TempDir(), "missing")
+		if err := newFSGate().verify(t.Context()); err == nil {
+			t.Error("verify() = nil, want error when the state dir is missing")
+		}
+		if _, err := os.Lstat(stateRoot); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("verify() left %q behind (lstat: %v); only the start creates the state dir", stateRoot, err)
 		}
 	})
 }
 
-func TestBaseDirVerifier_TimesOutWhileProbeSlotHeld(t *testing.T) {
-	verifier := newBaseDirVerifier()
-	verifier.slot <- struct{}{}
+func TestFSGatePrepare_CreatesAMissingDirPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "new")
+	if reach, err := newFSGate().prepare(t.Context(), dir); err != nil || reach != nil {
+		t.Fatalf("prepare() = reach %v, err %v, want nil, nil", reach, err)
+	}
+	if reach, err := filesafe.CheckDataDir(dir); err != nil || reach != nil {
+		t.Errorf("prepare() made %q, which others can reach or CheckDataDir refuses: reach %v, err %v", dir, reach, err)
+	}
+}
+
+// TestFSGatePrepare_RefusesADirItCannotWrite pins the start's write probe: a
+// private directory drs cannot write, such as one on a read-only root, is
+// refused, so the health marker never starts in degraded mode.
+func TestFSGatePrepare_RefusesADirItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	_, err := newFSGate().prepare(t.Context(), dir)
+	if err == nil || !strings.Contains(err.Error(), "not writable") {
+		t.Errorf("prepare(a 0500 dir) = %v, want a not writable refusal", err)
+	}
+}
+
+// TestFSGate_ACallThatNeverReturnsFailsAtTheDeadline pins the bound on a
+// filesystem that stops answering: the hung call fails at fsCallBudget, and
+// so does the next one, which waits for the slot the hung call still holds.
+func TestFSGate_ACallThatNeverReturnsFailsAtTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := newFSGate()
+		release := make(chan struct{})
+		defer close(release)
+
+		start := time.Now()
+		err := gate.do(t.Context(), func(context.Context) error { <-release; return nil })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("do(a call that never returns) = %v, want context.DeadlineExceeded", err)
+		}
+		if got := time.Since(start); got != fsCallBudget {
+			t.Errorf("do(a call that never returns) returned after %v, want %v", got, fsCallBudget)
+		}
+		err = gate.do(t.Context(), func(context.Context) error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "earlier filesystem call") {
+			t.Errorf("do() behind the hung call = %v, want a deadline waiting for the earlier call", err)
+		}
+	})
+}
+
+// TestFSGate_ACallPastItsDeadlineNeverStarts pins the check after the slot is
+// taken: with the slot free and the context done, do takes the slot, starts
+// no call and says so, never blaming an earlier call that does not exist.
+func TestFSGate_ACallPastItsDeadlineNeverStarts(t *testing.T) {
+	gate := newFSGate()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var ran atomic.Bool
+	for range 64 {
+		err := gate.do(ctx, func(context.Context) error { ran.Store(true); return nil })
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "not started") {
+			t.Fatalf("do(a done context, the slot free) = %v, want context.Canceled and the call not started, never an earlier call blamed", err)
+		}
+	}
+	if ran.Load() {
+		t.Error("do ran a call whose context was already done")
+	}
+	if err := gate.do(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Errorf("do() after the refused calls = %v, want nil: a refusal must give the slot back", err)
+	}
+}
+
+func TestFSGate_TimesOutWhileSlotHeld(t *testing.T) {
+	useRoots(t)
+	gate := newFSGate()
+	gate.slot <- struct{}{}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	err := verifier.verifyAt(ctx, t.TempDir())
+	err := gate.verify(ctx)
 
-	<-verifier.slot
+	<-gate.slot
 	if err == nil {
-		t.Fatal("verifyAt() = nil with the probe slot held and context done, want a timeout error")
+		t.Fatal("verify() = nil with the slot held and context done, want an error")
 	}
-	if !strings.Contains(err.Error(), "timed out waiting for an earlier probe") {
-		t.Errorf("verifyAt() error = %v, want it to mention the earlier probe", err)
+	if !strings.Contains(err.Error(), "waiting for an earlier filesystem call") {
+		t.Errorf("verify() error = %v, want it to mention the earlier call", err)
 	}
 	if !errors.Is(err, context.Canceled) {
-		t.Errorf("verifyAt() error = %v, want it to wrap context.Canceled", err)
+		t.Errorf("verify() error = %v, want it to wrap context.Canceled", err)
 	}
-	if err := verifier.verifyAt(t.Context(), t.TempDir()); err != nil {
-		t.Errorf("verifyAt() = %v after the slot was released, want nil", err)
+	if err := gate.verify(t.Context()); err != nil {
+		t.Errorf("verify() = %v after the slot was released, want nil", err)
 	}
 }
 
-func TestBaseDirVerifier_DerivedDeadlineBoundsSlotWait(t *testing.T) {
+func TestFSGate_DerivedDeadlineBoundsSlotWait(t *testing.T) {
+	useRoots(t)
 	synctest.Test(t, func(t *testing.T) {
-		verifier := newBaseDirVerifier()
-		verifier.slot <- struct{}{}
+		gate := newFSGate()
+		gate.slot <- struct{}{}
 
-		err := verifier.verifyAt(t.Context(), t.TempDir())
+		err := gate.verify(t.Context())
 
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("verifyAt() with a live parent and held slot = %v, want context.DeadlineExceeded", err)
+			t.Errorf("verify() with a live parent and held slot = %v, want context.DeadlineExceeded", err)
 		}
 	})
 }
 
-func TestLogBaseDirError_HintFollowsTheVerdict(t *testing.T) {
+func TestLogStateDirError_HintFollowsTheVerdict(t *testing.T) {
+	useRoots(t)
 	occupied := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(occupied, []byte("x"), 0o600); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -253,7 +314,7 @@ func TestLogBaseDirError_HintFollowsTheVerdict(t *testing.T) {
 			err: func(t *testing.T) error {
 				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 				defer cancel()
-				return newBaseDirVerifier().verifyAt(ctx, t.TempDir())
+				return newFSGate().verify(ctx)
 			},
 			wantHint: "mounted and responding",
 			notHint:  "mount a writable volume",
@@ -261,7 +322,7 @@ func TestLogBaseDirError_HintFollowsTheVerdict(t *testing.T) {
 		{
 			name: "the directory refused the write",
 			err: func(t *testing.T) error {
-				return probeBaseDirWrite(t.Context(), filepath.Join(occupied, "child"))
+				return probeDirWrite(t.Context(), filepath.Join(occupied, "child"))
 			},
 			wantHint: "mount a writable volume",
 			notHint:  "mounted and responding",
@@ -275,23 +336,23 @@ func TestLogBaseDirError_HintFollowsTheVerdict(t *testing.T) {
 				t.Fatal("setup: the arm under test returned nil")
 			}
 
-			logBaseDirError("/data", err)
+			logStateDirError(err)
 
-			hint, ok := rec.AttrValueExact("base directory preflight failed", "hint")
+			hint, ok := rec.AttrValueExact("state directory preflight failed", "hint")
 			if !ok {
-				t.Fatalf("logBaseDirError(%v) logged no hint attribute on the preflight record", err)
+				t.Fatalf("logStateDirError(%v) logged no hint attribute on the preflight record", err)
 			}
 			if !strings.Contains(hint, tt.wantHint) {
-				t.Errorf("logBaseDirError(%v) hint = %q, want it to mention %q", err, hint, tt.wantHint)
+				t.Errorf("logStateDirError(%v) hint = %q, want it to mention %q", err, hint, tt.wantHint)
 			}
 			if strings.Contains(hint, tt.notHint) {
-				t.Errorf("logBaseDirError(%v) hint = %q, must not mention %q", err, hint, tt.notHint)
+				t.Errorf("logStateDirError(%v) hint = %q, must not mention %q", err, hint, tt.notHint)
 			}
 		})
 	}
 }
 
-func TestProbeBaseDirWrite(t *testing.T) {
+func TestProbeDirWrite(t *testing.T) {
 	t.Run("reports not writable when the probe cannot be created", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory write permissions")
@@ -302,36 +363,33 @@ func TestProbeBaseDirWrite(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
-		err := probeBaseDirWrite(t.Context(), dir)
+		err := probeDirWrite(t.Context(), dir)
 		if err == nil {
-			t.Fatal("probeBaseDirWrite() = nil, want error when the write probe cannot be created")
+			t.Fatal("probeDirWrite() = nil, want error when the write probe cannot be created")
 		}
 		if !strings.Contains(err.Error(), "not writable") {
-			t.Errorf("probeBaseDirWrite() error = %v, want it to mention %q", err, "not writable")
+			t.Errorf("probeDirWrite() error = %v, want it to mention %q", err, "not writable")
 		}
 	})
-	// A probe that was never ATTEMPTED is not a permission diagnosis: the
-	// library returns its error return (as opposed to a stage outcome) only
-	// when it created nothing at all, so wording that as "not writable" would
-	// blame a perfectly good volume for a cancelled preflight — the exact
-	// misreport the hint in logBaseDirError would send an operator chasing.
+	// The library returns an error, rather than a stage outcome, only when it
+	// created nothing, so calling that "not writable" would blame a good volume.
 	t.Run("a cancelled context reports the probe was not attempted, not a verdict", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		dir := t.TempDir()
 
-		err := probeBaseDirWrite(ctx, dir)
+		err := probeDirWrite(ctx, dir)
 		if err == nil {
-			t.Fatal("probeBaseDirWrite() = nil with a cancelled context, want an error")
+			t.Fatal("probeDirWrite() = nil with a cancelled context, want an error")
 		}
 		if !strings.Contains(err.Error(), "not attempted") {
-			t.Errorf("probeBaseDirWrite() error = %v, want it to mention %q", err, "not attempted")
+			t.Errorf("probeDirWrite() error = %v, want it to mention %q", err, "not attempted")
 		}
 		if strings.Contains(err.Error(), "not writable") {
-			t.Errorf("probeBaseDirWrite() error = %v, must not report a writability verdict", err)
+			t.Errorf("probeDirWrite() error = %v, must not report a writability verdict", err)
 		}
 		if !errors.Is(err, context.Canceled) {
-			t.Errorf("probeBaseDirWrite() error = %v, want it to wrap context.Canceled", err)
+			t.Errorf("probeDirWrite() error = %v, want it to wrap context.Canceled", err)
 		}
 	})
 	t.Run("reports a leaked probe file as a cleanup failure", func(t *testing.T) {
@@ -343,22 +401,22 @@ func TestProbeBaseDirWrite(t *testing.T) {
 			Err:    cause,
 		}
 
-		err := baseDirProbeResultError("/data", res)
+		err := probeResultError("/data", res)
 
 		if err == nil {
-			t.Fatal("baseDirProbeResultError(remove-stage leak) = nil, want a cleanup error")
+			t.Fatal("probeResultError(remove-stage leak) = nil, want a cleanup error")
 		}
 		if !strings.Contains(err.Error(), "/data") {
-			t.Errorf("baseDirProbeResultError(remove-stage leak) = %v, want base directory %q", err, "/data")
+			t.Errorf("probeResultError(remove-stage leak) = %v, want the directory %q", err, "/data")
 		}
 		if !strings.Contains(err.Error(), ".probe") {
-			t.Errorf("baseDirProbeResultError(remove-stage leak) = %v, want probe name %q", err, ".probe")
+			t.Errorf("probeResultError(remove-stage leak) = %v, want probe name %q", err, ".probe")
 		}
 		if !strings.Contains(err.Error(), "remove probe file") {
-			t.Errorf("baseDirProbeResultError(remove-stage leak) = %v, want remove stage", err)
+			t.Errorf("probeResultError(remove-stage leak) = %v, want remove stage", err)
 		}
 		if !errors.Is(err, cause) {
-			t.Errorf("baseDirProbeResultError(remove-stage leak) = %v, want it to wrap the cleanup failure", err)
+			t.Errorf("probeResultError(remove-stage leak) = %v, want it to wrap the cleanup failure", err)
 		}
 	})
 }

@@ -3,6 +3,8 @@
 renovate_scheduler_runs_total{result="aborted",scope="full"} 1
 renovate_scheduler_runs_total{result="complete",scope="full"} 0
 renovate_scheduler_runs_total{result="contained",scope="full"} 0
+renovate_scheduler_runs_total{result="discovery_empty",scope="full"} 0
+renovate_scheduler_runs_total{result="discovery_failed",scope="full"} 0
 renovate_scheduler_runs_total{result="failed",scope="full"} 0
 renovate_scheduler_runs_total{result="preflight_failed",scope="full"} 0
 renovate_scheduler_runs_total{result="repository_error",scope="full"} 0
@@ -13,6 +15,8 @@ renovate_scheduler_runs_total{result="token_unavailable",scope="full"} 0
 renovate_scheduler_runs_total{result="aborted",scope="scoped"} 0
 renovate_scheduler_runs_total{result="complete",scope="scoped"} 1
 renovate_scheduler_runs_total{result="contained",scope="scoped"} 0
+renovate_scheduler_runs_total{result="discovery_empty",scope="scoped"} 0
+renovate_scheduler_runs_total{result="discovery_failed",scope="scoped"} 0
 renovate_scheduler_runs_total{result="failed",scope="scoped"} 0
 renovate_scheduler_runs_total{result="preflight_failed",scope="scoped"} 0
 renovate_scheduler_runs_total{result="repository_error",scope="scoped"} 1
@@ -36,6 +40,8 @@ renovate_scheduler_last_run_ok{scope="scoped"} 1
 renovate_scheduler_last_run_result{result="aborted",scope="full"} 1
 renovate_scheduler_last_run_result{result="complete",scope="full"} 0
 renovate_scheduler_last_run_result{result="contained",scope="full"} 0
+renovate_scheduler_last_run_result{result="discovery_empty",scope="full"} 0
+renovate_scheduler_last_run_result{result="discovery_failed",scope="full"} 0
 renovate_scheduler_last_run_result{result="failed",scope="full"} 0
 renovate_scheduler_last_run_result{result="preflight_failed",scope="full"} 0
 renovate_scheduler_last_run_result{result="repository_error",scope="full"} 0
@@ -46,6 +52,8 @@ renovate_scheduler_last_run_result{result="token_unavailable",scope="full"} 0
 renovate_scheduler_last_run_result{result="aborted",scope="scoped"} 0
 renovate_scheduler_last_run_result{result="complete",scope="scoped"} 0
 renovate_scheduler_last_run_result{result="contained",scope="scoped"} 0
+renovate_scheduler_last_run_result{result="discovery_empty",scope="scoped"} 0
+renovate_scheduler_last_run_result{result="discovery_failed",scope="scoped"} 0
 renovate_scheduler_last_run_result{result="failed",scope="scoped"} 0
 renovate_scheduler_last_run_result{result="preflight_failed",scope="scoped"} 0
 renovate_scheduler_last_run_result{result="repository_error",scope="scoped"} 1
@@ -61,7 +69,7 @@ renovate_scheduler_last_run_exit_code{scope="scoped"} 1
 # TYPE renovate_scheduler_last_run_timestamp_seconds gauge
 renovate_scheduler_last_run_timestamp_seconds{scope="full"} 1772366400
 renovate_scheduler_last_run_timestamp_seconds{scope="scoped"} 1772373600
-# HELP renovate_scheduler_last_success_timestamp_seconds Unix time the scope's last complete run ended; for the full scope, read back from RENOVATE_BASE_DIR after a restart.
+# HELP renovate_scheduler_last_success_timestamp_seconds Unix time the scope's last complete run ended; for the full scope, read back from the state directory after a restart.
 # TYPE renovate_scheduler_last_success_timestamp_seconds gauge
 renovate_scheduler_last_success_timestamp_seconds{scope="full"} 1772344800
 renovate_scheduler_last_success_timestamp_seconds{scope="scoped"} 1772370000

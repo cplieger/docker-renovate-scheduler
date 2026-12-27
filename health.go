@@ -1,8 +1,8 @@
 package main
 
 import (
-	"math"
 	"net/http"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -11,28 +11,23 @@ import (
 
 // healthMarkerPath is the file the daemon mirrors its verdict to; Docker's
 // HEALTHCHECK re-invokes the binary with the `health` subcommand, which reads it.
-var healthMarkerPath = health.MarkerPath("docker-renovate-scheduler")
+func healthMarkerPath() string { return filepath.Join(runtimeRoot, healthMarkerName) }
 
 // probeLease is the lease the health subcommand arms: the daemon's runLease
 // for the settings the environment holds.
 func probeLease() time.Duration {
 	interval, scheduleEnabled := loadInterval()
-	return runLease(interval, scheduleEnabled, loadRunTimeout(), appConfigured())
+	return runLease(interval, scheduleEnabled, loadRunTimeout())
 }
 
 // runLease is how old a healthy verdict may grow before the schedule counts as
-// stuck: two intervals plus one run's budget, RUN_TIMEOUT, and in GitHub App
-// mode the token request's tokenMintBudget before it. External mode arms none
-// (0).
-func runLease(interval time.Duration, scheduleEnabled bool, runTimeout time.Duration, appMode bool) time.Duration {
+// stuck: two intervals plus one job's budget, RUN_TIMEOUT, which also bounds an
+// App pass's token requests and their waits. External mode arms none (0).
+func runLease(interval time.Duration, scheduleEnabled bool, runTimeout time.Duration) time.Duration {
 	if !scheduleEnabled {
 		return 0
 	}
-	run := runTimeout
-	if appMode {
-		run = min(runTimeout, math.MaxInt64-tokenMintBudget) + tokenMintBudget
-	}
-	return health.Lease{Interval: interval, Cycles: 2, Timeout: run, Attempts: 1}.Duration()
+	return health.Lease{Interval: interval, Cycles: 2, Timeout: runTimeout, Attempts: 1}.Duration()
 }
 
 // Reasons /healthz lists. Fixed sentences, because the route answers with no login.

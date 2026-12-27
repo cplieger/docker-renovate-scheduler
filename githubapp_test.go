@@ -33,7 +33,6 @@ import (
 	"github.com/cplieger/forgeapi/v3/creds"
 	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/measure/v3"
-	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
 	"github.com/cplieger/go/slogx/capture"
 )
@@ -43,6 +42,10 @@ const (
 	testInstallation = 77
 	testToken        = "ghs_test-installation-token"
 	testTokenExpiry  = "2030-01-02T03:04:05Z"
+	// testRepo is the repository the fake installation lists and a test
+	// discovery run finds (reported).
+	testRepo   = "owner/repo"
+	testRepoID = 4201
 )
 
 var testAppKey = sync.OnceValue(func() *rsa.PrivateKey {
@@ -131,23 +134,124 @@ func fakeApp(t *testing.T, installationID int64) *appConfig {
 	return &appConfig{key: key, appID: appID, installationID: installationID}
 }
 
-// fakeGitHub returns the scheduler's App source for app, built as production
-// builds it, answered by handler; opts follow the scheduler's.
+// fakeGitHub returns a run's App source for app, built as production builds
+// it, answered by handler; opts follow the scheduler's.
 func fakeGitHub(t *testing.T, app *appConfig, handler http.HandlerFunc, opts ...forgeapi.Option) *creds.AppSource {
 	t.Helper()
-	src, err := newAppSource(app, slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
+	src, err := newAppSource(app, runGrant(), slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
 	if err != nil {
 		t.Fatalf("newAppSource: %v", err)
 	}
 	return src
 }
 
-// useFakeGitHub gives d a fresh App's installationID and its source answered
-// by handler, as runDaemon pairs them.
-func useFakeGitHub(t *testing.T, d *daemon, installationID int64, handler http.HandlerFunc, opts ...forgeapi.Option) {
+// revokedTokens counts each token revoke a fake GitHub answered, with status
+// (204 unless a test sets another before the run), and holds the
+// repositories its installation lists, testRepo unless a test sets others,
+// and unlisted, those it holds that its list leaves out.
+type revokedTokens struct {
+	repos    map[string]int64
+	unlisted map[int64]bool
+	mu       sync.Mutex
+	tokens   []string
+	status   int
+}
+
+func (r *revokedTokens) got() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.tokens)
+}
+
+// installationRepos is GitHub's page of the installation's repositories.
+func (r *revokedTokens) installationRepos(w http.ResponseWriter) {
+	rows := make([]map[string]any, 0, len(r.repos))
+	for _, name := range slices.Sorted(maps.Keys(r.repos)) {
+		owner, repo, _ := strings.Cut(name, "/")
+		page := githubWebBase + "/" + name
+		rows = append(rows, map[string]any{
+			"id": r.repos[name], "name": repo, "full_name": name, "owner": map[string]any{"login": owner, "id": 1, "type": "User"},
+			"html_url": page, "clone_url": page + ".git", "default_branch": "main", "visibility": "public",
+			"private": false, "archived": false, "fork": false, "permissions": map[string]any{"pull": true},
+		})
+	}
+	body, _ := json.Marshal(map[string]any{"total_count": len(rows), "repositories": rows})
+	w.Header().Set("X-GitHub-Request-Id", "fake")
+	writeJSON(w, http.StatusOK, string(body))
+}
+
+// installationRepo is GitHub's answer to a read of repository id under the
+// installation token: a private repository's record for one the
+// installation holds, listed or not, else 404.
+func (r *revokedTokens) installationRepo(w http.ResponseWriter, id string) {
+	n, _ := strconv.ParseInt(id, 10, 64)
+	w.Header().Set("X-GitHub-Request-Id", "fake")
+	if !r.unlisted[n] && !slices.Contains(slices.Collect(maps.Values(r.repos)), n) {
+		writeJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+		return
+	}
+	page := githubWebBase + "/owner/r" + id
+	body, _ := json.Marshal(map[string]any{
+		"id": n, "name": "r" + id, "full_name": "owner/r" + id, "owner": map[string]any{"login": "owner", "id": 1, "type": "User"},
+		"html_url": page, "clone_url": page + ".git", "default_branch": "main", "visibility": "private",
+		"private": true, "archived": false, "fork": false, "permissions": map[string]any{"pull": true},
+	})
+	writeJSON(w, http.StatusOK, string(body))
+}
+
+// useFakeGitHub gives d a fresh App's installationID with each source
+// answered by handler, after a token revoke, which it answers 204 and
+// records, and the installation's repositories list, which it answers.
+func useFakeGitHub(t *testing.T, d *daemon, installationID int64, handler http.HandlerFunc, opts ...forgeapi.Option) *revokedTokens {
 	t.Helper()
+	github, revoked := fakeInstallation(handler)
 	d.app = fakeApp(t, installationID)
-	d.tokens = fakeGitHub(t, d.app, handler, opts...)
+	d.sourceOpts = slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(github))}, opts)
+	return revoked
+}
+
+// fakeInstallation is GitHub answering a token revoke with revoked's
+// status, which it records, the installation's repositories list from
+// revoked's repos, and every other request with handler.
+func fakeInstallation(handler http.HandlerFunc) (http.HandlerFunc, *revokedTokens) {
+	revoked := &revokedTokens{repos: map[string]int64{testRepo: testRepoID}, status: http.StatusNoContent}
+	return revoked.serve(handler), revoked
+}
+
+// readBody is r's body, read whole.
+func readBody(r *http.Request) []byte {
+	body, _ := io.ReadAll(r.Body)
+	return body
+}
+
+// fakeAnswer answers r, whose body a test already read, as revoked's fake
+// installation does, minting tokenBody for a token request.
+func fakeAnswer(revoked *revokedTokens, w http.ResponseWriter, r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	revoked.serve(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusCreated, tokenBody()) })(w, r)
+}
+
+// serve answers a revoke, the versions read and the repositories list as
+// GitHub would, and every other request with handler.
+func (revoked *revokedTokens) serve(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/installation/token":
+			revoked.mu.Lock()
+			revoked.tokens = append(revoked.tokens, r.Header.Get("Authorization"))
+			revoked.mu.Unlock()
+			w.WriteHeader(revoked.status)
+		case r.Method == http.MethodGet && r.URL.Path == "/versions":
+			w.Header().Set("X-GitHub-Request-Id", "fake")
+			writeJSON(w, http.StatusOK, `["2022-11-28"]`)
+		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories":
+			revoked.installationRepos(w)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repositories/"):
+			revoked.installationRepo(w, strings.TrimPrefix(r.URL.Path, "/repositories/"))
+		default:
+			handler(w, r)
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body string) {
@@ -190,6 +294,7 @@ func TestLoadAppConfig(t *testing.T) {
 		{name: "relative key file path", env: map[string]string{envAppID: "1", envAppKeyFile: "app.pem"}, wantErr: envAppKeyFile + ": filesafe: unsafe path: not absolute"},
 		{name: "directory as the key file", env: map[string]string{envAppID: "1", envAppKeyFile: "@dir"}, wantErr: envAppKeyFile + ": filesafe: not a regular file"},
 		{name: "key file over the size cap", env: map[string]string{envAppID: "1", envAppKeyFile: "@big"}, wantErr: envAppKeyFile + ": filesafe: file too large"},
+		{name: "a GitHub token and a shared Redis beside the App settings start App mode", env: map[string]string{envAppID: "4242", envAppKeyFile: "@key", "RENOVATE_TOKEN": "pat-wide", "RENOVATE_PACKAGES_PAT": testPAT, "RENOVATE_REDIS_URL": "redis://redis.invalid", "RENOVATE_CONFIG": `{"token":"pat-wide"}`}, wantApp: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -201,7 +306,7 @@ func TestLoadAppConfig(t *testing.T) {
 			if err := os.WriteFile(big, make([]byte, maxKeyFileBytes+1), 0o600); err != nil {
 				t.Fatalf("write oversized key: %v", err)
 			}
-			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
+			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline, "RENOVATE_TOKEN", "RENOVATE_PACKAGES_PAT", "RENOVATE_REDIS_URL", "RENOVATE_CONFIG"} {
 				t.Setenv(k, "")
 			}
 			var keyPath string
@@ -331,7 +436,7 @@ func TestLoadAppConfig_FIFOKeyFileIsRefusedWithoutBlocking(t *testing.T) {
 
 // TestRunDaemon_AppModeStartNeverLogsTheKeyPath boots the daemon in App mode
 // with a key file whose path holds a token-shaped string. Not parallel: it
-// swaps the global slog default and uses healthMarkerPath.
+// swaps the global slog default and uses healthMarkerPath().
 func TestRunDaemon_AppModeStartNeverLogsTheKeyPath(t *testing.T) {
 	const tokenShaped = "ghp_misplaced-secret-value"
 	keyPath := filepath.Join(t.TempDir(), tokenShaped)
@@ -339,14 +444,13 @@ func TestRunDaemon_AppModeStartNeverLogsTheKeyPath(t *testing.T) {
 	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
 		t.Fatalf("write key file: %v", err)
 	}
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
 	t.Setenv("RUN_TIMEOUT", "1h")
 	t.Setenv(envAppID, "4242")
 	t.Setenv(envAppInstallationID, "77")
 	t.Setenv(envAppKeyFile, keyPath)
 	t.Setenv(envAppKeyInline, "")
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
 	var buf bytes.Buffer
 	var mu sync.Mutex
 	capture.SwapDefault(t, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -377,7 +481,7 @@ func TestRunDaemon_AppModeStartNeverLogsTheKeyPath(t *testing.T) {
 // stops the daemon before it binds the trigger socket. Not parallel: it
 // swaps the global slog default.
 func TestRunDaemon_UnreadableKeyFileFailsAtStart(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", "off")
 	t.Setenv(envAppID, "4242")
 	t.Setenv(envAppKeyFile, filepath.Join(t.TempDir(), "missing.pem"))
@@ -431,7 +535,7 @@ func TestRunDaemon_MisplacedSecretNeverReachesTheLog(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			t.Setenv("RUN_INTERVAL", "off")
 			for _, k := range []string{envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline} {
 				t.Setenv(k, "")
@@ -467,43 +571,8 @@ func TestRunDaemon_MisplacedSecretNeverReachesTheLog(t *testing.T) {
 	}
 }
 
-func TestRunTimeoutFor_StopsTheRunBeforeTheTokenExpires(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		runTimeout time.Duration
-		life       time.Duration
-		want       time.Duration
-		wantErr    bool
-	}{
-		{name: "an hour's token caps a two-hour timeout 2m before it expires", runTimeout: 2 * time.Hour, life: time.Hour, want: 58 * time.Minute},
-		{name: "a shorter timeout stays", runTimeout: 30 * time.Minute, life: time.Hour, want: 30 * time.Minute},
-		{name: "a token expiring inside the margin leaves no run", runTimeout: time.Hour, life: 90 * time.Second, wantErr: true},
-		{name: "a token leaving under a second past the margin leaves no run", runTimeout: time.Hour, life: tokenExpiryMargin + 500*time.Millisecond, wantErr: true},
-		{name: "a token leaving a second past the margin leaves a one-second run", runTimeout: time.Hour, life: tokenExpiryMargin + time.Second, want: time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			// The bubble's clock stands still, so the expiry is exactly tt.life away.
-			synctest.Test(t, func(t *testing.T) {
-				got, err := runTimeoutFor(tt.runTimeout, time.Now().Add(tt.life))
-				if (err != nil) != tt.wantErr {
-					t.Fatalf("runTimeoutFor(%s, now+%s) error = %v, want error %v", tt.runTimeout, tt.life, err, tt.wantErr)
-				}
-				if err != nil && !strings.Contains(err.Error(), "under 2m1s from now") {
-					t.Errorf("runTimeoutFor(%s, now+%s) error = %q, want it to name the refusal's bound, 2m1s", tt.runTimeout, tt.life, err)
-				}
-				if got != tt.want {
-					t.Errorf("runTimeoutFor(%s, now+%s) = %s, want %s", tt.runTimeout, tt.life, got, tt.want)
-				}
-			})
-		})
-	}
-}
-
 // appModeDaemon returns a daemon whose App source is answered by handler.
-func appModeDaemon(t *testing.T, runner scheduler.CommandRunner, handler http.HandlerFunc, opts ...forgeapi.Option) *daemon {
+func appModeDaemon(t *testing.T, runner runCommand, handler http.HandlerFunc, opts ...forgeapi.Option) *daemon {
 	t.Helper()
 	d, _ := newBareDaemon(t, runner)
 	useFakeGitHub(t, d, testInstallation, handler, opts...)
@@ -511,53 +580,51 @@ func appModeDaemon(t *testing.T, runner scheduler.CommandRunner, handler http.Ha
 	return d
 }
 
-// TestExecute_CapsTheRunTimeoutAtTheMintedTokensExpiry is not parallel: it
-// swaps the global slog default.
-func TestExecute_CapsTheRunTimeoutAtTheMintedTokensExpiry(t *testing.T) {
-	const capped = "run timeout capped to the installation token's life"
-	tests := []struct {
-		name       string
-		runTimeout time.Duration
-		life       time.Duration
-		want       time.Duration
-		wantCapped int
-	}{
-		{name: "an hour outlasts a 30-minute token", runTimeout: time.Hour, life: 30 * time.Minute, want: 28 * time.Minute, wantCapped: 1},
-		{name: "ten minutes fits inside it", runTimeout: 10 * time.Minute, life: 30 * time.Minute, want: 10 * time.Minute, wantCapped: 0},
-		// A host clock 5 minutes behind GitHub's reads a fresh token's hour as 65 minutes.
-		{name: "a token stating 65 minutes is held to GitHub's hour on the host's clock", runTimeout: 2 * time.Hour, life: 65 * time.Minute, want: 58 * time.Minute, wantCapped: 1},
+// TestRepoTimeoutFitsInTheTokensLife: the per-run cap ends well
+// before the hour its installation token lasts, so no run outlives its
+// token.
+func TestRepoTimeoutFitsInTheTokensLife(t *testing.T) {
+	if repoTimeout > installationTokenLife-2*time.Minute {
+		t.Errorf("repoTimeout = %s, want it at least 2m inside the token's %s", repoTimeout, installationTokenLife)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
-			rec := capture.Default(t)
-			expiry := time.Now().Add(tt.life).UTC().Truncate(time.Second)
+}
+
+// TestAppPass_ARepositoryRunStopsAtItsCapOrTheDeadline: a repository's run
+// gets the shorter of its 15-minute cap and the time left before RUN_TIMEOUT.
+func TestAppPass_ARepositoryRunStopsAtItsCapOrTheDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		runTimeout, want time.Duration
+	}{
+		{"the repository's cap", time.Hour, repoTimeout},
+		{"the time RUN_TIMEOUT leaves", 10 * time.Minute, 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRoots(t)
 			d := appModeDaemon(t, recordingRunner("true", nil), func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, http.StatusCreated, tokenBodyExpiring(expiry.Format(time.RFC3339)))
+				writeJSON(w, http.StatusCreated, tokenBody())
 			})
-			d.timeout = tt.runTimeout
+			d.timeout = tc.runTimeout
 			var got time.Duration
-			d.runOnce = func(_ context.Context, timeout time.Duration, _ string, _ runPayload, _ scheduler.CommandRunner) runResult {
+			d.runOnce = discovering(func(_ context.Context, timeout time.Duration, _ string, _ *launch, _ runCommand) runResult {
 				got = timeout
 				return runResult{outcome: runComplete}
-			}
-
+			})
 			j := newJob("interval", nil, nil)
 			d.execute(t.Context(), t.Context().Done(), j)
 			<-j.Result()
-
-			if got > tt.want || got < tt.want-5*time.Second {
-				t.Errorf("run timeout = %s, want %s: the shortest of RUN_TIMEOUT, the token's expiry and an hour from the mint, less %s", got, tt.want, tokenExpiryMargin)
-			}
-			if n := rec.CountLevel(slog.LevelInfo, capped); n != tt.wantCapped {
-				t.Errorf("%q logged %d times, want %d", capped, n, tt.wantCapped)
+			if got > tc.want || got < tc.want-5*time.Second {
+				t.Errorf("repository run timeout = %s, want %s", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestExecute_AppModeMintsWithTheAppIDAndTheFullGrant(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+// TestExecute_AppModeMintsWithTheAppIDAndRenovatesPermissions: a
+// repository's token request carries the App's JWT and asks for
+// renovatePermissions alone, over that repository's ID alone.
+func TestExecute_AppModeMintsWithTheAppIDAndRenovatesPermissions(t *testing.T) {
+	useRoots(t)
 	var gotMethod, gotPath, gotAuth string
 	var gotBody []byte
 	d := appModeDaemon(t, recordingRunner("true", nil), func(w http.ResponseWriter, r *http.Request) {
@@ -584,52 +651,154 @@ func TestExecute_AppModeMintsWithTheAppIDAndTheFullGrant(t *testing.T) {
 	if iss, want := verifyJWT(t, jwt)["iss"], strconv.Itoa(d.app.appID); iss != want {
 		t.Errorf("bearer JWT iss = %v, want the App ID %s", iss, want)
 	}
-	var body map[string]any
-	if len(bytes.TrimSpace(gotBody)) > 0 {
-		if err := json.Unmarshal(gotBody, &body); err != nil {
-			t.Fatalf("token request body %q is not JSON: %v", gotBody, err)
+	wantGrant(t, gotBody, []int64{testRepoID})
+}
+
+// TestRunGrant: a run's token asks for the repository permissions
+// Renovate's GitHub App documentation lists, written out here so a change
+// to the list fails, over the repositories named, or the whole installation.
+func TestRunGrant(t *testing.T) {
+	documented := map[string]string{
+		"administration": "read", "checks": "write", "contents": "write", "issues": "write", "merge_queues": "write",
+		"metadata": "read", "pull_requests": "write", "statuses": "write", "vulnerability_alerts": "read", "workflows": "write",
+	}
+	for _, ids := range [][]int64{nil, {42}} {
+		if g := runGrant(ids...); !maps.Equal(g.Permissions, documented) || !slices.Equal(g.RepositoryIDs, ids) || g.Repositories != nil {
+			t.Errorf("runGrant(%v) = %+v, want the documented permissions over %v", ids, g, ids)
 		}
 	}
-	for _, field := range []string{"permissions", "repositories", "repository_ids"} {
-		if _, narrowed := body[field]; narrowed {
-			t.Errorf("token request body carries %q, want the installation's full grant", field)
-		}
+}
+
+// wantGrant fails t unless body, a token request's, asks for
+// renovatePermissions over ids, or over the whole installation for none.
+func wantGrant(t *testing.T, body []byte, ids []int64) {
+	t.Helper()
+	var got struct {
+		Permissions   map[string]string `json:"permissions"`
+		Repositories  []string          `json:"repositories"`
+		RepositoryIDs []int64           `json:"repository_ids"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("token request body %q is not JSON: %v", body, err)
+	}
+	if !maps.Equal(got.Permissions, renovatePermissions) || got.Repositories != nil || !slices.Equal(got.RepositoryIDs, ids) {
+		t.Errorf("token request asks %+v, want renovatePermissions over %v", got, ids)
+	}
+}
+
+// TestExecute_RevokesTheRunsTokenAtItsEnd: every token a pass got, the
+// listing's and each repository's, ends at GitHub afterwards, whatever
+// Renovate did, and a revoke that fails leaves the run's outcome alone with
+// one warning each. Not parallel: it swaps the global slog default.
+func TestExecute_RevokesTheRunsTokenAtItsEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, exit string
+		status     int
+		ok         bool
+	}{
+		{"a complete run", "0", http.StatusNoContent, true},
+		{"a failed repository run", "1", http.StatusNoContent, false},
+		{"a revoke GitHub refuses", "0", http.StatusForbidden, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRoots(t)
+			rec := capture.Default(t)
+			d, _ := newBareDaemon(t, func(l *launch) []string {
+				if l.report == discoveredFile {
+					return []string{"/bin/sh", "-c", reported(l, "exit 0")}
+				}
+				return []string{"/bin/sh", "-c", reported(l, "exit "+tc.exit)}
+			})
+			revoked := useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusCreated, tokenBody())
+			}, forgeapi.WithRetries(0))
+			revoked.status = tc.status
+			j := newJob("interval", nil, nil)
+			d.execute(t.Context(), t.Context().Done(), j)
+			if out := <-j.Result(); out.OK != tc.ok {
+				t.Errorf("run outcome ok = %v (reason %q), want %v", out.OK, out.Reason, tc.ok)
+			}
+			got := revoked.got()
+			if len(got) != 2 || !strings.Contains(got[0], testToken) || !strings.Contains(got[1], testToken) {
+				t.Errorf("revokes = %q, want the listing token's and the repository token's", got)
+			}
+			if n, want := rec.CountLevel(slog.LevelWarn, "github app installation token not revoked; it ends at its expiry"), 2*boolDigit(tc.status != http.StatusNoContent); n != want {
+				t.Errorf("not-revoked warnings = %d, want %d", n, want)
+			}
+		})
 	}
 }
 
 func TestExecute_AppModeRunsRenovateWithTheMintedToken(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	d := appModeDaemon(t, shellAssertRunner(`[ "$RENOVATE_TOKEN" = "`+testToken+`" ]`),
 		func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusCreated, tokenBody()) })
 
-	j := newJob("external", nil, []string{"RENOVATE_TOKEN=pat-from-the-exec", "PATH=" + os.Getenv("PATH")})
+	j := newJob("external", nil, []string{"PATH=" + os.Getenv("PATH")})
 	d.execute(t.Context(), t.Context().Done(), j)
 
 	if out := <-j.Result(); !out.OK {
-		t.Errorf("run outcome ok = false (reason %q), want the child to see the minted token over the forwarded PAT", out.Reason)
+		t.Errorf("run outcome ok = false (reason %q), want the child to see the minted token", out.Reason)
 	}
 }
 
-// TestExecute_AppModeWithoutAForwardedEnvKeepsTheDaemonEnvironment covers the
-// built-in schedule, whose jobs carry a nil env.
+// TestExecute_AppModeDropsATriggersGitHubToken: in App mode a trigger's
+// variable RUN_KEEP_ENV does not list never reaches the run, which runs,
+// and drs names it alone; one RUN_KEEP_ENV lists reaches it, with a warning
+// that names what it holds. Serial: swaps slog.Default.
+func TestExecute_AppModeDropsATriggersGitHubToken(t *testing.T) {
+	for _, tc := range []struct {
+		name, keep, check, want, attr, value string
+	}{
+		{"not listed", "", `[ -z "${RENOVATE_PACKAGES_PAT+set}" ]`, "renovate runs do not inherit these variables", "settings", "[RENOVATE_PACKAGES_PAT]"},
+		{"listed in RUN_KEEP_ENV", "RENOVATE_PACKAGES_PAT", `[ "$RENOVATE_PACKAGES_PAT" = "` + testPAT + `" ]`, "a variable RUN_KEEP_ENV names is passed to renovate runs", "setting", "RENOVATE_PACKAGES_PAT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRoots(t)
+			rec := capture.Default(t)
+			d := appModeDaemon(t, shellAssertRunner(`[ "$RENOVATE_TOKEN" = "`+testToken+`" ] && `+tc.check),
+				func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusCreated, tokenBody()) })
+			d.keepEnv = strings.Split(tc.keep, ",")
+			j := newJob("external", nil, []string{"RENOVATE_PACKAGES_PAT=" + testPAT})
+			d.execute(t.Context(), t.Context().Done(), j)
+
+			if out := <-j.Result(); !out.OK {
+				t.Errorf("run outcome = %+v, want the run to start and its check to pass", out)
+			}
+			w := requireSingle(t, rec, slog.LevelWarn, tc.want)
+			if got := requireRecordAttr(t, w, tc.attr).String(); got != tc.value {
+				t.Errorf("%s = %q, want %q", tc.attr, got, tc.value)
+			}
+			if key, value, found := leakedRecord(rec, "A1b2C3d4"); found {
+				t.Errorf("record attribute %s = %q holds the token's value", key, value)
+			}
+		})
+	}
+}
+
+// TestExecute_AppModeWithoutAForwardedEnvKeepsTheDaemonEnvironment covers
+// the built-in schedule, whose jobs carry a nil env: the run gets what
+// RUN_KEEP_ENV lists of drs's environment and nothing else of it.
 func TestExecute_AppModeWithoutAForwardedEnvKeepsTheDaemonEnvironment(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RENOVATE_TEST_AMBIENT", "from-the-daemon")
+	t.Setenv("RENOVATE_TEST_UNLISTED", "from-the-daemon")
 	d := appModeDaemon(t, shellAssertRunner(
-		`[ "$RENOVATE_TOKEN" = "`+testToken+`" ] && [ "$RENOVATE_TEST_AMBIENT" = "from-the-daemon" ]`,
+		`[ "$RENOVATE_TOKEN" = "`+testToken+`" ] && [ "$RENOVATE_TEST_AMBIENT" = "from-the-daemon" ] && [ -z "${RENOVATE_TEST_UNLISTED+set}" ]`,
 	),
 		func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusCreated, tokenBody()) })
+	d.keepEnv = []string{"RENOVATE_TEST_AMBIENT"}
 
 	j := newJob("interval", nil, nil)
 	d.execute(t.Context(), t.Context().Done(), j)
 
 	if out := <-j.Result(); !out.OK {
-		t.Errorf("run outcome ok = false (reason %q), want the child to see the minted token and the daemon's environment", out.Reason)
+		t.Errorf("run outcome ok = false (reason %q), want the child to see the minted token and the listed variable alone", out.Reason)
 	}
 }
 
 func TestExecute_TokenModeLeavesTheForwardedTokenAlone(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	d, _ := newBareDaemon(t, shellAssertRunner(`[ "$RENOVATE_TOKEN" = "pat-from-the-exec" ]`))
 
 	j := newJob("external", nil, []string{"RENOVATE_TOKEN=pat-from-the-exec", "PATH=" + os.Getenv("PATH")})
@@ -643,7 +812,7 @@ func TestExecute_TokenModeLeavesTheForwardedTokenAlone(t *testing.T) {
 // TestExecute_ResolvesTheSingleInstallationWhenNoIDIsSet is not parallel: it
 // swaps the global slog default.
 func TestExecute_ResolvesTheSingleInstallationWhenNoIDIsSet(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	rec := capture.Default(t)
 	var posted []string
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
@@ -664,84 +833,79 @@ func TestExecute_ResolvesTheSingleInstallationWhenNoIDIsSet(t *testing.T) {
 		}
 	}
 
-	if want := []string{"/app/installations/91/access_tokens", "/app/installations/91/access_tokens"}; !slices.Equal(posted, want) {
+	// Each pass mints its listing token and its repository's.
+	if want := slices.Repeat([]string{"/app/installations/91/access_tokens"}, 4); !slices.Equal(posted, want) {
 		t.Errorf("token requests = %q, want %q", posted, want)
 	}
 	if got := rec.CountExact("github app installation resolved"); got != 1 {
-		t.Errorf("'github app installation resolved' lines = %d, want 1 for one lookup", got)
+		t.Errorf("'github app installation resolved' lines = %d, want 1: the installation stayed the same", got)
 	}
 }
 
-// TestExecute_AReinstallRebuildsTheSource covers an App reinstalled under a
-// new installation ID: the old ID's token request answers 404, and the
-// lookup after forgeapi's 5-minute re-probe wait finds the new installation,
-// which ends the source. That run rebuilds the source once, mints for the new
-// installation and logs it once. Not parallel: it swaps the global slog
-// default and newTokenSource.
-func TestExecute_AReinstallRebuildsTheSource(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+// TestExecute_TheNextRunFindsAReinstall covers an App reinstalled under a
+// new installation ID: the pass on the old ID fails, and the next pass's own
+// sources look the installation up again, mint for the new one, the
+// repository's token still naming that repository's ID alone, and log it
+// once. Not parallel: it swaps the global slog default.
+func TestExecute_TheNextRunFindsAReinstall(t *testing.T) {
+	useRoots(t)
 	var mu sync.Mutex
-	installed, minted := "42", []string(nil)
+	installed, minted, bodies := "42", []string(nil), [][]byte(nil)
+	stale := false
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r.Method == http.MethodGet && r.URL.Path == "/app/installations" {
-			writeJSON(w, http.StatusOK, `[{"id":`+installed+`,"account":{"login":"octo"}}]`)
+			found := installed
+			if stale {
+				found, stale = "42", false
+			}
+			writeJSON(w, http.StatusOK, `[{"id":`+found+`,"account":{"login":"octo"}}]`)
 			return
 		}
 		if r.URL.Path != "/app/installations/"+installed+"/access_tokens" {
 			writeJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
 			return
 		}
-		minted = append(minted, installed)
+		body, _ := io.ReadAll(r.Body)
+		minted, bodies = append(minted, installed), append(bodies, body)
 		writeJSON(w, http.StatusCreated, tokenBody())
 	}
-	var rebuilt int
-	built := newTokenSource
-	newTokenSource = func(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, error) {
-		rebuilt++
-		return built(app, slices.Concat([]forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(handler))}, opts)...)
+	rec := capture.Default(t)
+	d, _ := newBareDaemon(t, recordingRunner("true", nil))
+	useFakeGitHub(t, d, 0, handler)
+	run := func() trigger.Result {
+		t.Helper()
+		j := newJob("interval", nil, nil)
+		d.execute(t.Context(), t.Context().Done(), j)
+		return <-j.Result()
 	}
-	t.Cleanup(func() { newTokenSource = built })
 
-	synctest.Test(t, func(t *testing.T) {
-		rec := capture.Default(t)
-		d, _ := newBareDaemon(t, recordingRunner("true", nil))
-		useFakeGitHub(t, d, 0, handler)
-		run := func() trigger.Result {
-			t.Helper()
-			j := newJob("interval", nil, nil)
-			d.execute(t.Context(), t.Context().Done(), j)
-			return <-j.Result()
-		}
+	if out := run(); !out.OK {
+		t.Fatalf("run before the reinstall = ok false (reason %q), want a token for installation 42", out.Reason)
+	}
+	mu.Lock()
+	installed, stale = "43", true
+	mu.Unlock()
+	if out := run(); out.OK || out.Reason != mintFailedReason {
+		t.Fatalf("run whose lookup still finds 42 = ok %v reason %q, want a failure with %q", out.OK, out.Reason, mintFailedReason)
+	}
+	if out := run(); !out.OK {
+		t.Fatalf("next run = ok false (reason %q), want a token for installation 43", out.Reason)
+	}
 
-		if out := run(); !out.OK {
-			t.Fatalf("run before the reinstall = ok false (reason %q), want a token for installation 42", out.Reason)
-		}
-		mu.Lock()
-		installed = "43"
-		mu.Unlock()
-		if out := run(); out.OK || out.Reason != mintFailedReason {
-			t.Fatalf("run on the uninstalled 42 = ok %v reason %q, want a failure with %q", out.OK, out.Reason, mintFailedReason)
-		}
-		time.Sleep(5*time.Minute + time.Second)
-		if out := run(); !out.OK {
-			t.Fatalf("run after the re-probe wait = ok false (reason %q), want a token for installation 43", out.Reason)
-		}
-
-		if !slices.Equal(minted, []string{"42", "43"}) {
-			t.Errorf("tokens minted for %q, want [42 43]", minted)
-		}
-		if rebuilt != 1 {
-			t.Errorf("sources rebuilt = %d, want 1, for the one reinstall", rebuilt)
-		}
-		if got := rec.AttrValuesExact("github app installation token issued", "installation_id"); !slices.Equal(got, []string{"42", "43"}) {
-			t.Errorf("issued lines' installation_id = %q, want [42 43], the installation each token was minted for", got)
-		}
-		if got := rec.AttrValuesExact("github app installation resolved", "installation_id"); !slices.Equal(got, []string{"42", "43"}) {
-			t.Errorf("resolved lines' installation_id = %q, want [42 43]: one line for each installation", got)
-		}
-	})
+	if !slices.Equal(minted, []string{"42", "42", "43", "43"}) {
+		t.Errorf("tokens minted for %q, want each good pass's two for its installation", minted)
+	}
+	if got := rec.AttrValuesExact("github app installation token issued", "installation_id"); !slices.Equal(got, []string{"42", "42", "43", "43"}) {
+		t.Errorf("issued lines' installation_id = %q, want the installation each token was minted for", got)
+	}
+	if len(bodies) == 4 {
+		wantGrant(t, bodies[3], []int64{testRepoID})
+	}
+	if got := rec.AttrValuesExact("github app installation resolved", "installation_id"); !slices.Equal(got, []string{"42", "43"}) {
+		t.Errorf("resolved lines' installation_id = %q, want [42 43]: one line for each installation", got)
+	}
 }
 
 // TestExecute_TokenFailureFailsTheRunWithoutStartingRenovate covers the
@@ -767,10 +931,17 @@ func TestExecute_TokenFailureFailsTheRunWithoutStartingRenovate(t *testing.T) {
 				writeJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
 			},
 		},
+		{
+			name:     "a permission the App does not grant",
+			wantHint: "Renovate's documented permissions",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, http.StatusUnprocessableEntity, `{"message":"The permissions requested are not granted to this installation."}`)
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			rec := capture.Default(t)
 			var started [][]string
 			d := appModeDaemon(t, recordingRunner("true", &started), tt.handler)
@@ -799,7 +970,7 @@ func TestExecute_TokenFailureFailsTheRunWithoutStartingRenovate(t *testing.T) {
 // TestExecute_SeveralInstallationsFailTheRunNamingTheCount is not parallel: it
 // swaps the global slog default.
 func TestExecute_SeveralInstallationsFailTheRunNamingTheCount(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	rec := capture.Default(t)
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	useFakeGitHub(t, d, 0, func(w http.ResponseWriter, _ *http.Request) {
@@ -884,7 +1055,7 @@ func (hangingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // a repository error it passes as a warning until it has lasted failureGrace,
 // while a rejected key (above) fails at once.
 func TestExecute_TokenOutageIsToleratedForTheGrace(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	var started [][]string
 	d := appModeDaemon(t, recordingRunner("true", &started),
 		func(w http.ResponseWriter, _ *http.Request) {
@@ -920,15 +1091,17 @@ func TestExecute_TokenOutageIsToleratedForTheGrace(t *testing.T) {
 // rateLimitedGitHub answers the first limited token requests 429 with
 // Retry-After: 30, and every later one with a token, recording when each
 // request arrived.
-func rateLimitedGitHub(limited int) (http.HandlerFunc, func() []time.Time) {
+func rateLimitedGitHub(limited ...int) (http.HandlerFunc, func() []time.Time, func() [][]byte) {
 	var mu sync.Mutex
 	var asked []time.Time
-	handler := func(w http.ResponseWriter, _ *http.Request) {
+	var bodies [][]byte
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		asked = append(asked, time.Now())
+		asked, bodies = append(asked, time.Now()), append(bodies, body)
 		n := len(asked)
 		mu.Unlock()
-		if n <= limited {
+		if slices.Contains(limited, n) {
 			w.Header().Set("Retry-After", "30")
 			writeJSON(w, http.StatusTooManyRequests, `{"message":"You have exceeded a secondary rate limit"}`)
 			return
@@ -936,71 +1109,94 @@ func rateLimitedGitHub(limited int) (http.HandlerFunc, func() []time.Time) {
 		writeJSON(w, http.StatusCreated, tokenBody())
 	}
 	return handler, func() []time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(asked)
-	}
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(asked)
+		}, func() [][]byte {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(bodies)
+		}
 }
 
 // TestExecute_RateLimitedMintDelaysTheRunUntilGitHubsWait covers a
-// rate-limited token request: the same run mints again once GitHub's wait has
-// passed, sending nothing before it, and then starts Renovate. Not parallel:
-// it swaps the global slog default.
+// rate-limited token request, the listing's or a repository's: the same
+// source mints again, with the same grant, the repository's still naming its
+// ID alone, once GitHub's wait has passed, sending nothing before it, and
+// then Renovate starts. Not parallel: it swaps the global slog default.
 func TestExecute_RateLimitedMintDelaysTheRunUntilGitHubsWait(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
-	synctest.Test(t, func(t *testing.T) {
-		rec := capture.Default(t)
-		handler, asked := rateLimitedGitHub(1)
-		d := appModeDaemon(t, nil, handler)
-		var runs int
-		d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-			runs++
-			return runResult{outcome: runComplete}
-		}
+	for _, tc := range []struct {
+		name    string
+		limited int
+		grants  [][]int64 // nil for the listing's grant
+	}{
+		{"the listing token", 1, [][]int64{nil, nil, {testRepoID}}},
+		{"a repository's token", 2, [][]int64{nil, {testRepoID}, {testRepoID}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRoots(t)
+			synctest.Test(t, func(t *testing.T) {
+				rec := capture.Default(t)
+				handler, asked, bodies := rateLimitedGitHub(tc.limited)
+				d := appModeDaemon(t, nil, handler)
+				var runs int
+				d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
+					runs++
+					return runResult{outcome: runComplete}
+				})
 
-		j := newJob("interval", nil, nil)
-		d.execute(t.Context(), t.Context().Done(), j)
+				j := newJob("interval", nil, nil)
+				d.execute(t.Context(), t.Context().Done(), j)
 
-		if out := <-j.Result(); !out.OK || out.Reason != "" {
-			t.Errorf("outcome = ok %v reason %q, want the delayed run's success", out.OK, out.Reason)
-		}
-		if runs != 1 {
-			t.Errorf("renovate started %d times, want once after GitHub's wait", runs)
-		}
-		got := asked()
-		if len(got) != 2 {
-			t.Fatalf("token requests = %d, want 2: the limited one and one after the wait", len(got))
-		}
-		if waited := got[1].Sub(got[0]); waited < 30*time.Second {
-			t.Errorf("second token request sent %s after the first, want no sooner than GitHub's 30s", waited)
-		}
-		if wait, ok := rec.Attr("renovate run delayed: github app token rate-limited", "retry_after"); !ok || wait.Duration() != 30*time.Second {
-			t.Errorf("delayed line retry_after = %v (found %v), want GitHub's 30s", wait, ok)
-		}
-		if n := rec.CountExact("renovate run skipped: github app token unavailable"); n != 0 {
-			t.Errorf("skipped lines = %d, want 0: a rate limit delays the run", n)
-		}
-		if !d.failingSince.IsZero() {
-			t.Errorf("failingSince = %v, want zero: a wait is no failure", d.failingSince)
-		}
-	})
+				if out := <-j.Result(); !out.OK || out.Reason != "" {
+					t.Errorf("outcome = ok %v reason %q, want the delayed run's success", out.OK, out.Reason)
+				}
+				if runs != 1 {
+					t.Errorf("renovate started %d times for the repository, want once after GitHub's wait", runs)
+				}
+				got := asked()
+				if len(got) != 3 {
+					t.Fatalf("token requests = %d, want 3: the limited one again after the wait, and the other", len(got))
+				}
+				if waited := got[tc.limited].Sub(got[tc.limited-1]); waited < 30*time.Second {
+					t.Errorf("the request after the limited one went %s after it, want no sooner than GitHub's 30s", waited)
+				}
+				for i, body := range bodies() {
+					if ids := tc.grants[i]; ids == nil {
+						wantListingGrant(t, body)
+					} else {
+						wantGrant(t, body, ids)
+					}
+				}
+				if wait, ok := rec.Attr("renovate run delayed: github app token rate-limited", "retry_after"); !ok || wait.Duration() != 30*time.Second {
+					t.Errorf("delayed line retry_after = %v (found %v), want GitHub's 30s", wait, ok)
+				}
+				if n := rec.CountExact("renovate run skipped: github app token unavailable"); n != 0 {
+					t.Errorf("skipped lines = %d, want 0: a rate limit delays the run", n)
+				}
+				if !d.failingSince.IsZero() {
+					t.Errorf("failingSince = %v, want zero: a wait is no failure", d.failingSince)
+				}
+			})
+		})
+	}
 }
 
 // TestExecute_ShutdownDuringARateLimitWaitCancelsTheRun is not parallel: it
 // swaps the global slog default.
 func TestExecute_ShutdownDuringARateLimitWaitCancelsTheRun(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	synctest.Test(t, func(t *testing.T) {
 		rec := capture.Default(t)
-		handler, asked := rateLimitedGitHub(1)
+		handler, asked, _ := rateLimitedGitHub(1)
 		d := appModeDaemon(t, nil, handler)
 		reg := measure.NewRegistry(metricsPrefix)
 		d.metrics = newRunMetrics(reg, "external", "app", runBoot{})
 		var runs int
-		d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+		d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 			runs++
 			return runResult{outcome: runComplete}
-		}
+		})
 		shutdown, stop := context.WithCancel(t.Context())
 		defer stop()
 
@@ -1029,111 +1225,6 @@ func TestExecute_ShutdownDuringARateLimitWaitCancelsTheRun(t *testing.T) {
 	})
 }
 
-// TestExecute_ARateLimitWaitKeepsHealthAsItWas covers a wait that outlasts
-// the built-in schedule's lease, then a run lasting most of its timeout:
-// /healthz answers through both as before the run, 200 for a healthy verdict
-// set near the lease's end and 503 for an unhealthy one.
-func TestExecute_ARateLimitWaitKeepsHealthAsItWas(t *testing.T) {
-	const (
-		interval   = 100 * time.Millisecond
-		runTimeout = 1200 * time.Millisecond
-		retryAfter = 2 * time.Second
-		// age lapses the verdict inside the wait's first half lease, before the
-		// first periodic refresh.
-		age = time.Second
-		// runLasts plus the time since the wait's last half-lease refresh,
-		// 600ms before its end, passes the lease, so only a refresh at the
-		// wait's end keeps the verdict fresh through the run.
-		runLasts = 1100 * time.Millisecond
-	)
-	lease := runLease(interval, true, runTimeout, false)
-	tests := []struct {
-		name    string
-		healthy bool
-		outcome runOutcome
-		want    int
-	}{
-		{name: "a healthy verdict stays fresh", healthy: true, outcome: runComplete, want: http.StatusOK},
-		{name: "an unhealthy verdict stays unhealthy", outcome: runFailed, want: http.StatusServiceUnavailable},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
-			synctest.Test(t, func(t *testing.T) {
-				waited := make(chan struct{})
-				var asked atomic.Int32
-				d, _ := newBareDaemon(t, nil)
-				useFakeGitHub(t, d, testInstallation, func(w http.ResponseWriter, _ *http.Request) {
-					switch asked.Add(1) {
-					case 1:
-						w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
-						writeJSON(w, http.StatusTooManyRequests, `{"message":"You have exceeded a secondary rate limit"}`)
-						return
-					case 2:
-						close(waited)
-					}
-					writeJSON(w, http.StatusCreated, tokenBody())
-				}, forgeapi.WithRetries(0))
-				d.installationID = testInstallation
-				d.timeout = runTimeout
-				var ran time.Duration
-				d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
-					began := time.Now()
-					time.Sleep(runLasts)
-					ran = time.Since(began)
-					return runResult{outcome: tt.outcome}
-				}
-				d.lease = lease
-				healthz := newHealthz(d.status, lease)
-				d.status.Set(tt.healthy)
-				time.Sleep(age)
-				start := time.Now()
-
-				j := newJob("interval", nil, nil)
-				done := make(chan struct{})
-				go func() { defer close(done); d.execute(t.Context(), t.Context().Done(), j) }()
-				probe := time.NewTicker(50 * time.Millisecond)
-				defer probe.Stop()
-				var probes, wrong, firstCode int
-				var waitedFor, firstAt time.Duration
-				var firstBody string
-				endOfWait := waited
-			probing:
-				for {
-					select {
-					case <-endOfWait:
-						waitedFor, endOfWait = time.Since(start), nil
-					case <-done:
-						break probing
-					case <-probe.C:
-						rec := httptest.NewRecorder()
-						healthz.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-						probes++
-						if rec.Code != tt.want {
-							if wrong == 0 {
-								firstAt, firstCode, firstBody = time.Since(start), rec.Code, rec.Body.String()
-							}
-							wrong++
-						}
-					}
-				}
-				<-j.Result()
-
-				if waitedFor <= lease {
-					t.Fatalf("the wait lasted %s, within the %s lease, so it tests nothing", waitedFor, lease)
-				}
-				if ran >= lease {
-					t.Fatalf("the run after the wait lasted %s, past the %s lease, so no refresh could keep the verdict fresh", ran, lease)
-				}
-				if wrong > 0 {
-					t.Errorf("/healthz answered other than %d on %d of %d probes during the wait and the run after it; the first, %s in: %d %s",
-						tt.want, wrong, probes, firstAt, firstCode, firstBody)
-				}
-			})
-		})
-	}
-}
-
 // TestExecute_ARateLimitWaitCountsNothingTowardTheGrace covers a run that
 // waits out two hour-long rate limits and then fails in a way an outage
 // causes: its failures count from the end of the wait, so a second failing
@@ -1159,7 +1250,7 @@ func TestExecute_ARateLimitWaitCountsNothingTowardTheGrace(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			synctest.Test(t, func(t *testing.T) {
 				var mu sync.Mutex
 				var asked []time.Time
@@ -1175,9 +1266,10 @@ func TestExecute_ARateLimitWaitCountsNothingTowardTheGrace(t *testing.T) {
 					}
 					tt.after(w, r)
 				}, forgeapi.WithRetries(0))
-				d.runOnce = func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult {
+				d.timeout = 3 * time.Hour
+				d.runOnce = discovering(func(context.Context, time.Duration, string, *launch, runCommand) runResult {
 					return runResult{outcome: tt.outcome}
-				}
+				})
 				run := func() trigger.Result {
 					t.Helper()
 					j := newJob("interval", nil, nil)
@@ -1191,8 +1283,8 @@ func TestExecute_ARateLimitWaitCountsNothingTowardTheGrace(t *testing.T) {
 				mu.Lock()
 				got := slices.Clone(asked)
 				mu.Unlock()
-				if len(got) != 3 || got[2].Sub(got[0]) < 2*time.Hour {
-					t.Fatalf("token requests = %v, want 3 spanning GitHub's two hour-long waits", got)
+				if len(got) < 3 || got[2].Sub(got[0]) < 2*time.Hour {
+					t.Fatalf("token requests = %v, want the third after GitHub's two hour-long waits", got)
 				}
 				afterWait := got[2]
 				if d.failingSince.Before(afterWait.Add(-time.Second)) {
@@ -1211,7 +1303,7 @@ func TestExecute_ARateLimitWaitCountsNothingTowardTheGrace(t *testing.T) {
 // neither the token nor the JWT in the output. Not parallel: it swaps the
 // global slog default.
 func TestExecute_TokenNeverReachesTheLog(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	var buf bytes.Buffer
 	var mu sync.Mutex
 	capture.SwapDefault(t, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -1267,7 +1359,7 @@ func TestExecute_AReflectedJWTNeverReachesTheLog(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+			useRoots(t)
 			var buf bytes.Buffer
 			var mu sync.Mutex
 			capture.SwapDefault(t, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -1318,15 +1410,14 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 
 // TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode reads the
 // page a real App-mode daemon serves after its startup run: the deadline sits
-// two intervals, one RUN_TIMEOUT and the token request's budget after the run
-// ended. Not parallel: it replaces newTokenSource and uses healthMarkerPath.
+// two intervals and one RUN_TIMEOUT after the run ended, as in token mode. Not parallel: it sets githubOptions and uses healthMarkerPath().
 func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testing.T) {
 	const (
 		interval   = time.Hour
 		runTimeout = 30 * time.Minute
 	)
 	addr := freeAddr(t)
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv("RUN_INTERVAL", interval.String())
 	t.Setenv("RUN_TIMEOUT", runTimeout.String())
 	t.Setenv("METRICS_LISTEN_ADDR", addr)
@@ -1334,15 +1425,11 @@ func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testin
 	t.Setenv(envAppInstallationID, strconv.Itoa(testInstallation))
 	t.Setenv(envAppKeyFile, writeKeyFile(t, false))
 	t.Setenv(envAppKeyInline, "")
-	t.Cleanup(func() { _ = os.Remove(healthMarkerPath) })
-	github := handlerTransport(func(w http.ResponseWriter, _ *http.Request) {
+	github, _ := fakeInstallation(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusCreated, tokenBody())
 	})
-	built := newTokenSource
-	newTokenSource = func(app *appConfig, opts ...forgeapi.Option) (*creds.AppSource, error) {
-		return built(app, append(opts, forgeapi.WithWireTransport(github), forgeapi.WithRetries(0))...)
-	}
-	t.Cleanup(func() { newTokenSource = built })
+	githubOptions = []forgeapi.Option{forgeapi.WithWireTransport(handlerTransport(github)), forgeapi.WithRetries(0)}
+	t.Cleanup(func() { githubOptions = nil })
 
 	cancel, done, runErr := startDaemonForTest(t, recordingRunner("true", nil))
 	var body string
@@ -1356,7 +1443,7 @@ func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testin
 			ended, _ = strconv.ParseFloat(v, 64)
 		}
 	}
-	lease := 2*interval + runTimeout + tokenMintBudget
+	lease := 2*interval + runTimeout
 	if got, want := sampleValue(t, body, metricsPrefix+"_run_deadline_timestamp_seconds"), ended+lease.Seconds(); got != want {
 		t.Errorf("run_deadline_timestamp_seconds = %.0f, want the run's end %.0f plus %s", got, ended, lease)
 	}
@@ -1364,5 +1451,85 @@ func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testin
 	awaitDaemonStopped(t, done)
 	if err := *runErr; err != nil {
 		t.Errorf("runDaemon() = %v, want nil", err)
+	}
+}
+
+// TestRunDaemon_TokenModeNamesNoVariable: in token mode every run gets drs's
+// environment, so the start names no variable, not even a GitHub token.
+// Serial: swaps slog.Default and the environment.
+func TestRunDaemon_TokenModeNamesNoVariable(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv("RENOVATE_TOKEN", "start-operator-token")
+	t.Setenv("RENOVATE_PACKAGES_PAT", testPAT)
+	rec := capture.Default(t)
+	cancel, done, runErr := startDaemonForTest(t, recordingRunner("true", nil))
+	waitFor(t, 2*time.Second, func() bool {
+		_, ok := findRecord(rec, "github auth mode")
+		return ok
+	}, "drs did not log its auth mode")
+	cancel()
+	awaitDaemonStopped(t, done)
+	if *runErr != nil {
+		t.Errorf("runDaemon() = %v, want nil", *runErr)
+	}
+	for _, msg := range []string{
+		"renovate runs do not inherit these variables", "renovate runs do not get this variable",
+		"a variable RUN_KEEP_ENV names is passed to renovate runs: each repository's code can read it",
+	} {
+		if _, found := findRecord(rec, msg); found {
+			t.Errorf("token mode logged %q, want no variable named", msg)
+		}
+	}
+}
+
+// TestRunDaemon_AppModeLogsWhatRunsDoNotGet: at start in App mode drs names,
+// by name alone, the variables of its own environment no run inherits, and
+// warns of RENOVATE_TOKEN and of a listed one classify flags, with no value.
+// Serial: swaps slog.Default and the environment.
+func TestRunDaemon_AppModeLogsWhatRunsDoNotGet(t *testing.T) {
+	useRoots(t)
+	clearAppEnv(t)
+	t.Setenv("RUN_INTERVAL", "off")
+	t.Setenv(envAppID, "4242")
+	t.Setenv(envAppKeyFile, writeKeyFile(t, false))
+	t.Setenv("RENOVATE_PACKAGES_PAT", testPAT)
+	t.Setenv("RENOVATE_TOKEN", "start-operator-token")
+	t.Setenv("RENOVATE_REDIS_URL", "redis://user:start-redis-password@redis.invalid")
+	t.Setenv("RENOVATE_HOST_RULES", "[{matchHost: 'ghcr.io', password: 'json5-password'}]")
+	t.Setenv(envRunKeepEnv, "RENOVATE_REDIS_URL")
+	rec := capture.Default(t)
+	cancel, done, runErr := startDaemonForTest(t, recordingRunner("true", nil))
+	waitFor(t, 2*time.Second, func() bool {
+		_, ok := findRecord(rec, "renovate runs do not inherit these variables")
+		return ok
+	}, "drs did not name the variables runs do not inherit")
+	cancel()
+	awaitDaemonStopped(t, done)
+	if *runErr != nil {
+		t.Errorf("runDaemon() = %v, want nil", *runErr)
+	}
+	omitted, _ := findRecord(rec, "renovate runs do not inherit these variables")
+	names, _ := requireRecordAttr(t, omitted, "settings").Any().([]string)
+	for name, want := range map[string]bool{
+		"RENOVATE_PACKAGES_PAT": true, "RENOVATE_HOST_RULES": true, "RENOVATE_REDIS_URL": false, "RENOVATE_TOKEN": false, envAppKeyFile: false, "HOME": false,
+	} {
+		if slices.Contains(names, name) != want {
+			t.Errorf("settings = %q, want %s among them: %t", names, name, want)
+		}
+	}
+	for msg, setting := range map[string]string{
+		"renovate runs do not get this variable":                                                       "RENOVATE_TOKEN",
+		"a variable RUN_KEEP_ENV names is passed to renovate runs: each repository's code can read it": "RENOVATE_REDIS_URL",
+	} {
+		if got := requireRecordAttr(t, requireSingle(t, rec, slog.LevelWarn, msg), "setting").String(); got != setting {
+			t.Errorf("%q names %q, want %q", msg, got, setting)
+		}
+	}
+	for _, value := range []string{"A1b2C3d4", "start-operator-token", "start-redis-password", "json5-password"} {
+		if key, v, found := leakedRecord(rec, value); found {
+			t.Errorf("record attribute %s = %q holds a value", key, v)
+		}
 	}
 }

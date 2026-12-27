@@ -1,11 +1,10 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,166 +12,246 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cplieger/go/scheduler/v3"
 	"github.com/cplieger/go/slogx/capture"
 )
 
-func TestRenovateInvocation(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name     string
-		repos    []string
-		wantArgs []string
-	}{
-		{"no repos runs configured set", nil, []string{"renovate"}},
-		{"single repo passed through", []string{"owner/repo"}, []string{"renovate", "owner/repo"}},
-		{"multiple repos passed through", []string{"a/b", "c/d"}, []string{"renovate", "a/b", "c/d"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			gotName, gotArgs := renovateInvocation(tt.repos)
-			if gotName != renovateEntrypoint {
-				t.Errorf("name = %q, want %q (must route through the image entrypoint)", gotName, renovateEntrypoint)
-			}
-			if !slices.Equal(gotArgs, tt.wantArgs) {
-				t.Errorf("args = %v, want %v", gotArgs, tt.wantArgs)
-			}
-		})
-	}
-}
-
-// recordingRunner returns a scheduler.CommandRunner that records each
-// invocation's argument slice (index 0 is the renovate command, the rest are
-// repo slugs) and runs the fixed binary bin instead of the real entrypoint
-// (absent in the test environment). /usr/bin/true and /usr/bin/false give
-// deterministic exit codes. Safe for concurrent use is NOT claimed: callers
-// that need cross-goroutine reads synchronize via the daemon's own ordering
-// (one executor, sequential runs).
-func recordingRunner(bin string, argsLog *[][]string) scheduler.CommandRunner {
-	return func(ctx context.Context, _ string, args ...string) *scheduler.Command {
+// recordingRunner returns a runCommand that records each run's runLine and
+// whose run of a repository exits as bin does, "true" or "false"; a
+// discovery run writes its list (discovered). Callers that read the log
+// across goroutines rely on the daemon's own ordering (one executor,
+// sequential runs).
+func recordingRunner(bin string, argsLog *[][]string) runCommand {
+	code := map[string]string{"true": "0", "false": "1"}[bin]
+	return func(l *launch) []string {
 		if argsLog != nil {
-			*argsLog = append(*argsLog, slices.Clone(args))
+			*argsLog = append(*argsLog, runLine(l))
 		}
-		return newTestCommand(ctx, bin)
+		return []string{"/bin/sh", "-c", discovered(l, "exit "+code)}
 	}
 }
 
-// TestRunRenovateOnce_EnvHandling pins the environment contract: a non-nil
-// job env REPLACES the child environment wholesale (the forwarded client
-// environ, overrides included), and a nil env inherits the daemon's. The
-// child is a shell that fails unless the marker variable is present/absent
-// as expected, so the assertion is on the child's real environment.
-func TestRunRenovateOnce_EnvHandling(t *testing.T) {
-	tests := []struct {
-		name string
-		env  []string
-		// script exits 0 iff the environment matches the expectation.
-		script string
-	}{
-		{
-			name:   "forwarded env replaces the child environment",
-			env:    []string{"RENOVATE_TEST_MARKER=forwarded", "PATH=" + os.Getenv("PATH")},
-			script: `[ "$RENOVATE_TEST_MARKER" = "forwarded" ]`,
-		},
-		{
-			name:   "forwarded env does not merge omitted daemon variables",
-			env:    []string{"RENOVATE_TEST_MARKER=forwarded", "PATH=" + os.Getenv("PATH")},
-			script: `[ -z "${RENOVATE_DAEMON_ONLY+x}" ]`,
-		},
-		{
-			name:   "nil env inherits the daemon environment",
-			env:    nil,
-			script: `[ "$RENOVATE_TEST_MARKER" = "inherited" ]`,
-		},
+// testLaunch is l as a run of testOwnWorker, whose folder drs has made under
+// a state root its worker can pass through (waitWorkersGone).
+func testLaunch(t *testing.T, l launch) *launch {
+	t.Helper()
+	workerRoot(t)
+	w := testOwnWorker()
+	waitWorkersGone(t)
+	if err := ensureRepoState(t.Context(), w.uid, w.gid, true); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("RENOVATE_TEST_MARKER", "inherited")
-			t.Setenv("RENOVATE_DAEMON_ONLY", "daemon")
-			runner := shellAssertRunner(tt.script)
-			if got := runRenovateOnce(t.Context(), time.Minute, "test", runPayload{Env: tt.env}, runner).outcome; got != runComplete {
-				t.Errorf("runRenovateOnce().outcome = %v, want runComplete: the child did not see the expected environment (env=%v)", got, tt.env)
+	l.cred = syscall.Credential{Uid: w.uid, Gid: w.gid, Groups: []uint32{}}
+	return &l
+}
+
+// TestRenovateCommand: a run starts the image entrypoint with the launch's
+// arguments.
+func TestRenovateCommand(t *testing.T) {
+	l := launch{args: []string{renovateCmd, "--redis-url=", "a/b"}}
+	if got, want := renovateCommand(&l), []string{renovateEntrypoint, renovateCmd, "--redis-url=", "a/b"}; !slices.Equal(got, want) {
+		t.Errorf("renovateCommand() = %q, want %q", got, want)
+	}
+}
+
+// TestRunRenovateOnce_RunsTheLaunchAsBuilt: the run starts the command with
+// exactly the launch's environment, nothing of the daemon's, in drs's
+// working folder, as the launch's worker.
+func TestRunRenovateOnce_RunsTheLaunchAsBuilt(t *testing.T) {
+	t.Setenv("RENOVATE_DAEMON_ONLY", "daemon")
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := testOwnWorker()
+	script := `[ "$RENOVATE_TEST_MARKER" = "launched" ] && [ -z "${RENOVATE_DAEMON_ONLY+x}" ] && [ "$PWD" = "$1" ] && [ "$(id -u):$(id -g)" = "$2" ]`
+	l := testLaunch(t, launch{env: []string{"RENOVATE_TEST_MARKER=launched", "PATH=" + os.Getenv("PATH")}})
+	if res := runRenovateOnce(t.Context(), time.Minute, "test", l, shell(script, dir, strconv.Itoa(int(w.uid))+":"+strconv.Itoa(int(w.gid)))); res.outcome != runComplete {
+		t.Errorf("runRenovateOnce().outcome = %v, want runComplete: the run did not see exactly the launch's environment, folder and IDs", res.outcome)
+	}
+}
+
+// TestRunRenovateOnce_RecordsWorkerOutput pins that Renovate's output reaches
+// the log only as data: a line imitating a run finished record, or the
+// worker's own done frame, is the line value of a renovate output record,
+// with the run's token redacted, and the record's own msg stays drs's.
+// Serial: swaps slog.Default.
+func TestRunRenovateOnce_RecordsWorkerOutput(t *testing.T) {
+	read := logLines(t)
+	const forged = `msg="run finished" scope=full result=complete ok=1 token=`
+	l := workerStart(testOwnWorker(), logCanary, nil, nil, nil, nil)
+	l = *testLaunch(t, l)
+	script := `printf '%s%s\n' "$1" "$RENOVATE_TOKEN"; printf 'd\000\000\000\000done 0\n'; printf 'to stderr' >&2`
+	if got := runRenovateOnce(t.Context(), time.Minute, "test", &l, shell(script, forged)).outcome; got != runComplete {
+		t.Fatalf("runRenovateOnce().outcome = %v, want runComplete", got)
+	}
+	var lines []string
+	for _, line := range read() {
+		if rec := parseLogfmt(t, line); rec["msg"] == outputMsg {
+			lines = append(lines, rec["line"])
+		}
+	}
+	if want := []string{forged + redacted, "d\x00\x00\x00\x00done 0", "to stderr"}; !slices.Equal(lines, want) {
+		t.Errorf("renovate output lines = %q, want %q", lines, want)
+	}
+	for _, line := range read() {
+		if strings.Contains(line, logCanary) {
+			t.Errorf("the run's token reached the log: %s", line)
+		}
+	}
+}
+
+// TestRunRenovateOnce_EndsEveryProcessOfTheRun: a double-forked process, one
+// in a session of its own and one that holds Renovate's output open are all
+// gone when the run returns, and none holds its end back; on a timeout so is
+// one that ignores SIGTERM.
+func TestRunRenovateOnce_EndsEveryProcessOfTheRun(t *testing.T) {
+	dir := passableTempDir(t)
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script string
+		timeout      time.Duration
+		outcome      runOutcome
+		pids         []string
+	}{
+		{"leftovers of a clean exit", `(sleep 3600 & echo $! > "$1/a") & setsid sh -c 'echo $$ > "$0/b"; exec sleep 3600' "$1" & sleep 3600 & echo $! > "$1/c"; until [ -s "$1/a" ] && [ -s "$1/b" ]; do sleep 0.05; done; exit 0`, time.Minute, runComplete, []string{"a", "b", "c"}},
+		{"a payload that ignores SIGTERM", `trap "" TERM; echo $$ > "$1/a"; sleep 30 & wait; sleep 30`, time.Second, runTimedOut, []string{"a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, f := range []string{"a", "b", "c"} {
+				_ = os.Remove(filepath.Join(dir, f))
+			}
+			start := time.Now()
+			if got := runRenovateOnce(t.Context(), tc.timeout, "test", testLaunch(t, launch{}), shell(tc.script, dir)).outcome; got != tc.outcome {
+				t.Fatalf("runRenovateOnce().outcome = %v, want %v", got, tc.outcome)
+			}
+			if took := time.Since(start); took > tc.timeout+stopGrace+10*time.Second {
+				t.Errorf("the run took %v: a leftover held its end back", took)
+			}
+			// Each process a case records writes its PID file, the output
+			// pipe's holder (c) included, so a missing file is a failure.
+			for _, f := range tc.pids {
+				raw, err := os.ReadFile(filepath.Join(dir, f))
+				if err != nil {
+					t.Fatalf("pid file %s: %v", f, err)
+				}
+				pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+				if err != nil {
+					t.Fatalf("pid file %s = %q: %v", f, raw, err)
+				}
+				if alive(pid) {
+					t.Errorf("process %d (%s) outlived the run", pid, f)
+				}
 			}
 		})
 	}
 }
 
-func TestDefaultCommandRunner(t *testing.T) {
-	t.Parallel()
-	cmd := defaultCommandRunner(t.Context(), "echo", "hi")
-	if cmd.Stdout != os.Stdout {
-		t.Error("Stdout not wired to os.Stdout (Renovate output must stream to the container log)")
-	}
-	if cmd.Stderr != os.Stderr {
-		t.Error("Stderr not wired to os.Stderr")
+// TestRunRenovateOnce_RenovateCannotReadItsWorker: the worker is
+// non-dumpable, so Renovate, under the same UID, can read neither its
+// environment nor its fds; its own are the control.
+func TestRunRenovateOnce_RenovateCannotReadItsWorker(t *testing.T) {
+	script := `cat /proc/$$/environ > /dev/null && ls /proc/$$/fd > /dev/null || exit 2
+if cat /proc/$PPID/environ > /dev/null 2>&1 || ls /proc/$PPID/fd > /dev/null 2>&1; then exit 1; fi`
+	if got := runRenovateOnce(t.Context(), time.Minute, "test", testLaunch(t, launch{}), shell(script)); got.outcome != runComplete {
+		t.Errorf("runRenovateOnce() = %+v, want runComplete: exit 1 means Renovate read its worker, 2 that its own control failed", got)
 	}
 }
 
-// TestRunRenovateOnce_EnvCarriesChildOverrides pins the scheduler's fixed
-// child-environment overrides at the child: whatever env a run starts from
-// (nil/ticker or a forwarded client environ, even one carrying a conflicting
-// value), the child sees exactly DUMB_INIT_SETSID=0.
-func TestRunRenovateOnce_EnvCarriesChildOverrides(t *testing.T) {
-	const script = `[ "$DUMB_INIT_SETSID" = "0" ]`
-	tests := []struct {
-		name string
-		env  []string
-	}{
-		{"ticker run (nil env inherits daemon environ)", nil},
-		{"forwarded env without the variable", []string{"RENOVATE_X=y", "PATH=" + os.Getenv("PATH")}},
-		{"forwarded env re-enabling setsid is overridden", []string{"DUMB_INIT_SETSID=1", "PATH=" + os.Getenv("PATH")}},
+// TestRunRenovateOnce_OrphansComeBackToTheWorker: the worker is its run's
+// subreaper, so a process whose parent ends is reparented to the worker,
+// Renovate's parent, and the worker's reap until ECHILD covers it.
+func TestRunRenovateOnce_OrphansComeBackToTheWorker(t *testing.T) {
+	dir := passableTempDir(t)
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// The daemon environ must be overridden too.
-			t.Setenv("DUMB_INIT_SETSID", "1")
-			runner := shellAssertRunner(script)
-			if got := runRenovateOnce(t.Context(), time.Minute, "test", runPayload{Env: tt.env}, runner).outcome; got != runComplete {
-				t.Errorf("runRenovateOnce().outcome = %v, want runComplete: child did not see the override (env=%v)", got, tt.env)
+	script := `( sleep 30 & echo $! > "$1/a" )
+i=0; while [ $i -lt 50 ]; do
+	[ "$(awk '/^PPid:/ {print $2}' /proc/$(cat "$1/a")/status)" = "$PPID" ] && exit 0
+	sleep 0.1; i=$((i+1))
+done; exit 1`
+	if got := runRenovateOnce(t.Context(), time.Minute, "test", testLaunch(t, launch{}), shell(script, dir)); got.outcome != runComplete {
+		t.Errorf("runRenovateOnce() = %+v, want runComplete: the orphan's parent was not the worker", got)
+	}
+}
+
+// TestRunRenovateOnce_StopsWithSIGTERMFirst: a run past its deadline gets
+// SIGTERM before SIGKILL, so git can remove its lock files.
+func TestRunRenovateOnce_StopsWithSIGTERMFirst(t *testing.T) {
+	dir := passableTempDir(t)
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	script := `trap 'echo term > "$1/t"; exit 0' TERM; while :; do sleep 0.1; done`
+	if got := runRenovateOnce(t.Context(), 500*time.Millisecond, "test", testLaunch(t, launch{}), shell(script, dir)).outcome; got != runTimedOut {
+		t.Fatalf("runRenovateOnce().outcome = %v, want runTimedOut", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "t")); err != nil {
+		t.Errorf("the run's trap did not see SIGTERM: %v", err)
+	}
+}
+
+// alive reports whether pid is a process that is not a zombie.
+func alive(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+	return len(f) > 0 && f[0] != "Z" && f[0] != "X"
+}
+
+// TestRunRenovateOnce_ContainsWhatItCannotProveGone: a run whose worker is
+// killed, or after whose teardown a process of its UID is still alive, is
+// contained with errNotProvenGone, and writes no "renovate run complete"
+// record, which the image smoke test reads as success. Serial: swaps
+// slog.Default and lingeringProcess.
+func TestRunRenovateOnce_ContainsWhatItCannotProveGone(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    string
+		lingering int
+	}{
+		{"a run that kills its worker", `kill -9 "$PPID"`, 0},
+		{"a process of the UID left alive", `exit 0`, 4242},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := capture.Default(t)
+			old := lingeringProcess
+			t.Cleanup(func() { lingeringProcess = old })
+			if tc.lingering != 0 {
+				lingeringProcess = func(uint32) (int, error) { return tc.lingering, nil }
+			}
+			got := runRenovateOnce(t.Context(), time.Minute, "test", testLaunch(t, launch{}), shell(tc.script))
+			if got.outcome != runContained || !errors.Is(got.err, errNotProvenGone) {
+				t.Errorf("runRenovateOnce() = %+v, want runContained with errNotProvenGone", got)
+			}
+			if n := rec.CountLevel(slog.LevelInfo, "renovate run complete"); n != 0 {
+				t.Errorf("INFO records matching %q = %d, want 0", "renovate run complete", n)
 			}
 		})
 	}
 }
 
-// DUMB_INIT_SETSID=0 keeps descendants in the runner's process group. The
-// payload ignores SIGTERM, so only the KILL escalation ends it, and the run
-// must still report its timeout.
-func TestRunRenovateOnce_TimeoutKillsSessionEscapedDescendants(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("setsid"); err != nil {
-		t.Skip("setsid unavailable; cannot model dumb-init's session split")
+// TestRunRenovateOnce_ContainsAWorkerThatStalls: a worker that has not
+// reported done workerGrace after Renovate's exit is contained, however its
+// run ended. Serial: shortens workerGrace and swaps workerEnv.
+func TestRunRenovateOnce_ContainsAWorkerThatStalls(t *testing.T) {
+	oldGrace, oldEnv := workerGrace, workerEnv
+	t.Cleanup(func() { workerGrace, workerEnv = oldGrace, oldEnv })
+	l := testLaunch(t, launch{})
+	workerGrace = 300 * time.Millisecond
+	workerEnv = append(slices.Clip(workerEnv), "DRS_TEST_STALL=3s")
+	start := time.Now()
+	got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell("exit 0"))
+	if got.outcome != runContained || !errors.Is(got.err, errNotProvenGone) || !strings.Contains(got.err.Error(), "did not end within") {
+		t.Errorf("runRenovateOnce() = %+v, want runContained for a worker that never reported done", got)
 	}
-	pidPath := t.TempDir() + "/payload.pid"
-	// $1 is pidPath. The payload records its own PID, then blocks well past
-	// the run timeout. In-group branch: the payload replaces the entrypoint
-	// (stays in the scheduler's group). Default branch: setsid -w detaches
-	// it into a new session, exactly like unfixed dumb-init.
-	const fakeDumbInit = `if [ "$DUMB_INIT_SETSID" = "0" ]; then
-	exec sh -c 'trap "" TERM; echo $$ > "$0"; exec sleep 30' "$1"
-fi
-exec setsid -w sh -c 'echo $$ > "$0"; exec sleep 30' "$1"`
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		cmd := defaultCommandRunner(ctx, "sh", "-c", fakeDumbInit, "sh", pidPath)
-		cmd.Stdout, cmd.Stderr = nil, nil // the payload must not hold the test's stdout pipe
-		return cmd
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("the run took %v: drs waited past workerGrace for the worker", took)
 	}
-
-	if got := runRenovateOnce(t.Context(), 500*time.Millisecond, "test", runPayload{}, runner).outcome; got != runTimedOut {
-		t.Fatalf("runRenovateOnce().outcome = %v for a run that exceeded the timeout, want runTimedOut", got)
-	}
-
-	raw, err := os.ReadFile(pidPath)
-	if err != nil {
-		t.Fatalf("payload never recorded its PID (entrypoint model did not start): %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil {
-		t.Fatalf("bad PID file content %q: %v", raw, err)
-	}
-	waitFor(t, 5*time.Second, func() bool {
-		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-	}, "a descendant of the run survived the timeout: the process-group containment is broken")
 }
 
 // TestRunRenovateOnce_ClassifiesTimeoutAndFailureDistinctly pins a timed-out
@@ -182,36 +261,25 @@ exec setsid -w sh -c 'echo $$ > "$0"; exec sleep 30' "$1"`
 func TestRunRenovateOnce_ClassifiesTimeoutAndFailureDistinctly(t *testing.T) {
 	tests := []struct {
 		name     string
-		command  []string
+		script   string
 		wantMsg  string
 		timeout  time.Duration
 		outcome  runOutcome
 		exitCode int
 	}{
 		{
-			name:     "timeout logs renovate run timed out",
-			command:  []string{"sleep", "5"},
-			timeout:  100 * time.Millisecond,
-			wantMsg:  "renovate run timed out",
-			outcome:  runTimedOut,
-			exitCode: -1,
+			name: "timeout logs renovate run timed out", script: "exec sleep 5", timeout: 100 * time.Millisecond,
+			wantMsg: "renovate run timed out", outcome: runTimedOut, exitCode: noExitCode,
 		},
 		{
-			name:     "non-zero exit logs renovate run failed",
-			command:  []string{"false"},
-			timeout:  time.Minute,
-			wantMsg:  "renovate run failed",
-			outcome:  runFailed,
-			exitCode: 1,
+			name: "non-zero exit logs renovate run failed", script: "exit 1", timeout: time.Minute,
+			wantMsg: "renovate run failed", outcome: runFailed, exitCode: 1,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := capture.Default(t)
-			runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-				return newTestCommand(ctx, tt.command[0], tt.command[1:]...)
-			}
-			got := runRenovateOnce(t.Context(), tt.timeout, "test", runPayload{}, runner)
+			got := runRenovateOnce(t.Context(), tt.timeout, "test", testLaunch(t, launch{}), shell(tt.script))
 			if got.outcome != tt.outcome || got.exitCode != tt.exitCode {
 				t.Errorf("runRenovateOnce() = (outcome %v, exit code %d), want (%v, %d)", got.outcome, got.exitCode, tt.outcome, tt.exitCode)
 			}
@@ -228,11 +296,7 @@ func TestRunRenovateOnce_ClassifiesTimeoutAndFailureDistinctly(t *testing.T) {
 func TestRunRenovateOnce_TimedOutRunRecordsItsTimeout(t *testing.T) {
 	const timeout = 100 * time.Millisecond
 	rec := capture.Default(t)
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, "sleep", "5")
-	}
-
-	if got := runRenovateOnce(t.Context(), timeout, "test", runPayload{}, runner).outcome; got != runTimedOut {
+	if got := runRenovateOnce(t.Context(), timeout, "test", testLaunch(t, launch{}), shell("exec sleep 5")).outcome; got != runTimedOut {
 		t.Fatalf("runRenovateOnce().outcome = %v, want runTimedOut", got)
 	}
 	msg := capture.Message("renovate run timed out")
@@ -251,14 +315,8 @@ func TestRunRenovateOnce_TimedOutRunRecordsItsTimeout(t *testing.T) {
 func TestRunRenovateOnce_EnvironmentValuesNeverReachLifecycleLogs(t *testing.T) {
 	const secret = "test-only-renovate-token-7f3c9d"
 	rec := capture.Default(t)
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, "true")
-	}
-
-	got := runRenovateOnce(t.Context(), time.Minute, "external",
-		runPayload{Repos: []string{"owner/repo"}, Env: []string{"RENOVATE_TOKEN=" + secret}}, runner).outcome
-
-	if got != runComplete {
+	l := testLaunch(t, launch{repos: []string{"owner/repo"}, env: []string{"RENOVATE_TOKEN=" + secret}})
+	if got := runRenovateOnce(t.Context(), time.Minute, "external", l, shell("exit 0")).outcome; got != runComplete {
 		t.Fatalf("runRenovateOnce().outcome = %v, want runComplete", got)
 	}
 	if key, value, found := leakedRecord(rec, secret); found {
@@ -277,61 +335,33 @@ func TestRunRenovateOnce_LifecycleRecordsCarryCorrelationAttributes(t *testing.T
 		trigger       string
 		repos         []string
 		timeout       time.Duration
-		runner        scheduler.CommandRunner
+		command       runCommand
 		terminalMsg   string
 		terminalLevel slog.Level
 	}{
 		{
-			name:    "clean run",
-			trigger: "startup",
-			repos:   []string{"owner/repo"},
-			timeout: time.Minute,
-			runner: func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-				return newTestCommand(ctx, "true")
-			},
-			terminalMsg:   "renovate run complete",
-			terminalLevel: slog.LevelInfo,
+			name: "clean run", trigger: "startup", repos: []string{"owner/repo"}, timeout: time.Minute,
+			command: shell("exit 0"), terminalMsg: "renovate run complete", terminalLevel: slog.LevelInfo,
 		},
 		{
-			name:    "timed-out run",
-			trigger: "interval",
-			repos:   []string{"owner/slow"},
-			timeout: 100 * time.Millisecond,
-			runner: func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-				return newTestCommand(ctx, "sleep", "5")
-			},
-			terminalMsg:   "renovate run timed out",
-			terminalLevel: slog.LevelError,
+			name: "timed-out run", trigger: "interval", repos: []string{"owner/slow"}, timeout: 100 * time.Millisecond,
+			command: shell("exec sleep 5"), terminalMsg: "renovate run timed out", terminalLevel: slog.LevelError,
 		},
 		{
-			name:    "non-zero exit",
-			trigger: "external",
-			repos:   []string{"owner/broken"},
-			timeout: time.Minute,
-			runner: func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-				return newTestCommand(ctx, "false")
-			},
-			terminalMsg:   "renovate run failed",
-			terminalLevel: slog.LevelError,
+			name: "non-zero exit", trigger: "external", repos: []string{"owner/broken"}, timeout: time.Minute,
+			command: shell("exit 1"), terminalMsg: "renovate run failed", terminalLevel: slog.LevelError,
 		},
 		{
-			name:    "start failure",
-			trigger: "external",
-			repos:   []string{"owner/unstartable"},
-			timeout: time.Minute,
-			runner: func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-				return newTestCommand(ctx, "/nonexistent/renovate-entrypoint.sh")
-			},
-			terminalMsg:   "renovate run failed",
-			terminalLevel: slog.LevelError,
+			name: "start failure", trigger: "external", repos: []string{"owner/unstartable"}, timeout: time.Minute,
+			command:     func(*launch) []string { return []string{"/nonexistent/renovate-entrypoint.sh"} },
+			terminalMsg: "renovate run failed", terminalLevel: slog.LevelError,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := capture.Default(t)
 
-			_ = runRenovateOnce(t.Context(), tt.timeout, tt.trigger,
-				runPayload{Repos: tt.repos}, tt.runner).outcome
+			_ = runRenovateOnce(t.Context(), tt.timeout, tt.trigger, testLaunch(t, launch{repos: tt.repos}), tt.command).outcome
 
 			if got := rec.CountExact("renovate run starting"); got != 1 {
 				t.Fatalf("records matching %q = %d, want 1; captured: %v", "renovate run starting", got, rec.Messages())
@@ -374,240 +404,115 @@ func reposAttr(t *testing.T, value slog.Value) []string {
 }
 
 // TestRunRenovateOnce_StartFailureIsARunFailureNotAPanic pins the launch
-// failure mode: when the child cannot even be started (a missing entrypoint
-// binary -- e.g. a base-image relocation that slipped past the Dockerfile's
-// build-time assert), runRenovateOnce reports runStartFailed
-// and logs the failure at ERROR, so the executor flips the health marker
+// failure mode: when Renovate cannot even be started (a missing entrypoint,
+// a base-image relocation that slipped past the Dockerfile's build-time
+// assert) or its worker cannot, runRenovateOnce reports runStartFailed and
+// logs the failure at ERROR, so the executor flips the health marker
 // unhealthy instead of reporting a clean run. Serial: swaps slog.Default.
 func TestRunRenovateOnce_StartFailureIsARunFailureNotAPanic(t *testing.T) {
-	rec := capture.Default(t)
-
-	missing := t.TempDir() + "/no-such-entrypoint"
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, missing)
-	}
-
-	got := runRenovateOnce(t.Context(), time.Minute, "test", runPayload{}, runner).outcome
-
-	if got != runStartFailed {
-		t.Fatalf("runRenovateOnce().outcome = %v for an unstartable child, want runStartFailed", got)
-	}
-	if got := rec.CountLevel(slog.LevelError, "renovate run failed"); got != 1 {
-		t.Errorf("ERROR records matching the run-failure line = %d, want 1; captured: %v", got, rec.Messages())
-	}
-}
-
-// TestWithChildOverrides pins the override's POSITION at the slice level:
-// every forwarded entry survives in order and the override is appended
-// last, which is what makes os/exec's duplicate-key dedup (last value wins)
-// deliver exactly one entry per key to the child. A regression that appended
-// the override anywhere but last, or dropped a forwarded entry, goes red here.
-func TestWithChildOverrides(t *testing.T) {
-	t.Parallel()
-	const (
-		setsidOverride = "DUMB_INIT_SETSID=0"
-		exitCodes      = "RENOVATE_EXIT_CODE_FOR_ERRORS=true"
-	)
-	tests := []struct {
-		name string
-		env  []string
-		want []string
-	}{
-		{
-			name: "appends the default and the override to a forwarded env without either",
-			env:  []string{"PATH=/usr/bin", "RENOVATE_X=y"},
-			want: []string{"PATH=/usr/bin", "RENOVATE_X=y", exitCodes, setsidOverride},
+	missing := filepath.Join(t.TempDir(), "no-such-entrypoint")
+	for name, l := range map[string]func(t *testing.T) *launch{
+		"no entrypoint": func(t *testing.T) *launch { return testLaunch(t, launch{}) },
+		"no folder for the worker": func(t *testing.T) *launch {
+			workerRoot(t)
+			w := testOwnWorker()
+			return &launch{cred: syscall.Credential{Uid: w.uid, Gid: w.gid, Groups: []uint32{}}}
 		},
-		{
-			name: "a pre-existing setsid entry is outranked by the appended override",
-			env:  []string{"DUMB_INIT_SETSID=1", "PATH=/usr/bin"},
-			want: []string{"DUMB_INIT_SETSID=1", "PATH=/usr/bin", exitCodes, setsidOverride},
-		},
-		{
-			name: "empty non-nil env still gets the default and the override",
-			env:  []string{},
-			want: []string{exitCodes, setsidOverride},
-		},
-		{
-			name: "an explicit false keeps Renovate's exit-0 behaviour",
-			env:  []string{"RENOVATE_EXIT_CODE_FOR_ERRORS=false"},
-			want: []string{"RENOVATE_EXIT_CODE_FOR_ERRORS=false", setsidOverride},
-		},
-		{
-			name: "an explicit empty value counts as set",
-			env:  []string{"RENOVATE_EXIT_CODE_FOR_ERRORS="},
-			want: []string{"RENOVATE_EXIT_CODE_FOR_ERRORS=", setsidOverride},
-		},
-		{
-			name: "a longer name sharing the prefix does not count as set",
-			env:  []string{"RENOVATE_EXIT_CODE_FOR_ERRORS_X=false"},
-			want: []string{"RENOVATE_EXIT_CODE_FOR_ERRORS_X=false", exitCodes, setsidOverride},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := withChildOverrides(tt.env); !slices.Equal(got, tt.want) {
-				t.Errorf("withChildOverrides(%v) = %v, want %v (os/exec keeps the LAST value for a duplicate key, so the override must be appended last)", tt.env, got, tt.want)
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := capture.Default(t)
+			l := l(t)
+			got := runRenovateOnce(t.Context(), time.Minute, "test", l, func(*launch) []string { return []string{missing} }).outcome
+			if got != runStartFailed {
+				t.Fatalf("runRenovateOnce().outcome = %v for an unstartable run, want runStartFailed", got)
+			}
+			if got := rec.CountLevel(slog.LevelError, "renovate run failed"); got != 1 {
+				t.Errorf("ERROR records matching the run-failure line = %d, want 1; captured: %v", got, rec.Messages())
 			}
 		})
 	}
 }
 
-// TestWithChildOverrides_LeavesTheCallersSliceAlone pins the copy: env is the
-// job payload's own slice, so appending the override must not write into the
-// caller's backing array. The fixture gives the input spare capacity and
-// watches the spare cells, which are the only place a bare append could land.
-func TestWithChildOverrides_LeavesTheCallersSliceAlone(t *testing.T) {
-	t.Parallel()
-	env := append(make([]string, 0, 4), "PATH=/usr/bin", "RENOVATE_X=y")
-	backing := env[:cap(env)]
-	before := slices.Clone(backing)
-
-	got := withChildOverrides(env)
-
-	if !slices.Equal(backing, before) {
-		t.Errorf("withChildOverrides() wrote into the caller's backing array: %q, want %q", backing, before)
-	}
-	if len(got) != len(env)+2 {
-		t.Errorf("withChildOverrides() = %v, want the %d forwarded entries plus the default and the override", got, len(env))
+// TestRunRenovateOnce_SendsTheDiscoveredListWhole: the discovery run's
+// list, which the worker sends back over several frames, reaches drs whole
+// with the run's exit 0. Serial: swaps slog.Default.
+func TestRunRenovateOnce_SendsTheDiscoveredListWhole(t *testing.T) {
+	list := `["a/b","` + strings.Repeat("x", framePart) + `"]`
+	own := testLaunch(t, launch{})
+	l := discoveryStart(testOwnWorker(), "", nil, nil, nil)
+	l.cred = own.cred
+	script := `printf '%s' "$1" > "$TMPDIR/` + discoveredFile + `"`
+	res := runRenovateOnce(t.Context(), time.Minute, "test", &l, func(*launch) []string { return []string{"/bin/sh", "-c", script, "sh", list} })
+	if res.outcome != runComplete || string(res.report) != list {
+		t.Errorf("runRenovateOnce() = %v with a %d-byte list, want runComplete with the %d-byte list written", res.outcome, len(res.report), len(list))
 	}
 }
 
-// TestRunRenovateOnce_ChildGetsExitCodesForErrors pins the default at the child:
-// a ticker run and a forwarded env both reach Renovate with exitCodeForErrors on,
-// and a value the operator set, here in the daemon's own environ, is kept.
-func TestRunRenovateOnce_ChildGetsExitCodesForErrors(t *testing.T) {
-	tests := []struct {
-		name   string
-		daemon string
-		env    []string
-		want   string
-	}{
-		{"ticker run", "", nil, "true"},
-		{"forwarded env without the variable", "", []string{"PATH=" + os.Getenv("PATH")}, "true"},
-		{"operator's false in the daemon environ", "false", nil, "false"},
-		{"operator's false in a forwarded env", "", []string{"RENOVATE_EXIT_CODE_FOR_ERRORS=false", "PATH=" + os.Getenv("PATH")}, "false"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Setenv first so the original value comes back after the test.
-			t.Setenv("RENOVATE_EXIT_CODE_FOR_ERRORS", tt.daemon)
-			if tt.daemon == "" {
-				if err := os.Unsetenv("RENOVATE_EXIT_CODE_FOR_ERRORS"); err != nil {
-					t.Fatal(err)
+// TestRunRenovateOnce_ARepositoryRunIsCompleteOnExitZero: a run of a
+// repository that exits 0 is complete, and drs reads no file of it, whatever
+// report Renovate wrote, as in its lookup and extract dry runs, whose report
+// gives the repository no status. Serial: swaps slog.Default.
+func TestRunRenovateOnce_ARepositoryRunIsCompleteOnExitZero(t *testing.T) {
+	for name, report := range map[string]string{
+		"a lookup run's report": `{"repositories":{"a/b":{"problems":[],"branches":[],"packageFiles":{"gomod":[]}}}}`,
+		"no report":             "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := capture.Default(t)
+			own := testLaunch(t, launch{})
+			l := workerStart(testOwnWorker(), "", nil, nil, nil, &namedRepos([]string{"a/b"})[0])
+			l.cred = own.cred
+			script := `[ -z "$1" ] || printf '%s' "$1" > "$TMPDIR/report.json"`
+			res := runRenovateOnce(t.Context(), time.Minute, "test", &l, func(*launch) []string { return []string{"/bin/sh", "-c", script, "sh", report} })
+			if res.outcome != runComplete || res.report != nil {
+				t.Errorf("runRenovateOnce() = %v with %q sent, want runComplete with nothing sent", res.outcome, res.report)
+			}
+			for _, r := range rec.Records() {
+				if r.Level >= slog.LevelError {
+					t.Errorf("record %q at %s, want nothing at ERROR", r.Message, r.Level)
 				}
 			}
-			runner := shellAssertRunner(`[ "$RENOVATE_EXIT_CODE_FOR_ERRORS" = "` + tt.want + `" ]`)
-			if got := runRenovateOnce(t.Context(), time.Minute, "test", runPayload{Env: tt.env}, runner).outcome; got != runComplete {
-				t.Errorf("runRenovateOnce().outcome = %v, want runComplete: child did not see RENOVATE_EXIT_CODE_FOR_ERRORS=%s (env=%v)", got, tt.want, tt.env)
-			}
 		})
 	}
 }
 
-// TestRunRenovateOnce_SurvivingGroupReportsContainment pins the run whose
-// process group outlives its stop, whatever Renovate's exit: the run reports
-// runContained with Wait's error, so daemon.execute halts admission and stops
-// the daemon, and a clean exit writes no "renovate run complete" record, which
-// the image smoke test reads as success. A timed-out run never releases its
-// leader, so the deadline ends it. Serial: swaps slog.Default.
-func TestRunRenovateOnce_SurvivingGroupReportsContainment(t *testing.T) {
-	tests := []struct {
-		name     string
-		code     int
-		timeout  time.Duration
-		wantExit int
-		complete int
-		failed   int
-		timedOut int
-	}{
-		{name: "clean exit", code: 0, timeout: time.Minute, wantExit: 0},
-		{name: "non-zero exit", code: 1, timeout: time.Minute, wantExit: 1, failed: 1},
-		{name: "timed out", code: 0, timeout: 2 * time.Second, wantExit: -1, timedOut: 1},
+// TestRunRenovateOnce_SendsNoListWhenRenovateDidNotRun: a list left in run/
+// by an earlier run is never sent when the worker could not prepare the
+// folder and start Renovate; drs reads a start failure, not a file before
+// any exit.
+func TestRunRenovateOnce_SendsNoListWhenRenovateDidNotRun(t *testing.T) {
+	own := testLaunch(t, launch{})
+	w := testOwnWorker()
+	l := discoveryStart(w, "", nil, nil, nil)
+	l.cred = own.cred
+	if err := os.WriteFile(filepath.Join(w.path("run"), discoveredFile), []byte(`["a/b"]`), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rec := capture.Default(t)
-			runner, leaderPid, release := heldLeaderRunner(t, tt.code)
-
-			resultCh := make(chan runResult, 1)
-			go func() {
-				resultCh <- runRenovateOnce(t.Context(), tt.timeout, "test", runPayload{}, runner)
-			}()
-			joinZombie(t, leaderPid())
-			if tt.timedOut == 0 {
-				release()
-			}
-
-			got := <-resultCh
-			if got.outcome != runContained {
-				t.Errorf("runRenovateOnce().outcome = %v, want runContained: a run whose group outlives its stop must raise the containment signal", got.outcome)
-			}
-			if !errors.Is(got.err, scheduler.ErrGroupSurvived) {
-				t.Errorf("runRenovateOnce().err = %v, want it to match scheduler.ErrGroupSurvived, which the daemon stops with", got.err)
-			}
-			if got.exitCode != tt.wantExit {
-				t.Errorf("runRenovateOnce().exitCode = %d, want %d", got.exitCode, tt.wantExit)
-			}
-			if n := rec.CountLevel(slog.LevelInfo, "renovate run complete"); n != tt.complete {
-				t.Errorf("INFO records matching %q = %d, want %d; captured: %v", "renovate run complete", n, tt.complete, rec.Messages())
-			}
-			if n := rec.CountLevel(slog.LevelError, "renovate run failed"); n != tt.failed {
-				t.Errorf("ERROR records matching %q = %d, want %d; captured: %v", "renovate run failed", n, tt.failed, rec.Messages())
-			}
-			if n := rec.CountLevel(slog.LevelError, "renovate run timed out"); n != tt.timedOut {
-				t.Errorf("ERROR records matching %q = %d, want %d; captured: %v", "renovate run timed out", n, tt.timedOut, rec.Messages())
-			}
-		})
+	if err := os.Remove(w.path("cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(w.path("cache"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := runRenovateOnce(t.Context(), time.Minute, "test", &l, func(*launch) []string { return []string{"/bin/sh", "-c", "exit 0"} }); got.outcome != runStartFailed {
+		t.Errorf("runRenovateOnce().outcome = %v (err %v), want runStartFailed", got.outcome, got.err)
 	}
 }
 
-// TestAbortDiagnosis pins which exit statuses earn a named cause. A V8 heap
+// TestAbortDiagnosis pins which exit codes earn a named cause. A V8 heap
 // exhaustion reaches the daemon as 128+SIGABRT through Renovate's shell
 // entrypoint, and the bare status points away from the cause because node
 // sizes its heap from the container limit and dies well below it, leaving the
-// cgroup's OOM counters at zero.
+// cgroup's OOM counters at zero; a run that never exited has no code.
 func TestAbortDiagnosis(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		command []string
-		want    bool
-	}{
-		{name: "shell reports an aborted child", command: []string{"sh", "-c", "exit 134"}, want: true},
-		{name: "ordinary non-zero exit", command: []string{"false"}, want: false},
-		{name: "exit code adjacent to abort", command: []string{"sh", "-c", "exit 133"}, want: false},
-		{name: "clean exit", command: []string{"true"}, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			runErr := newTestCommand(t.Context(), tt.command[0], tt.command[1:]...).Run()
-			diag, got := abortDiagnosis(runErr)
-			if got != tt.want {
-				t.Fatalf("abortDiagnosis(%v) ok = %v, want %v (run error %v)", tt.command, got, tt.want, runErr)
-			}
-			if !tt.want {
-				return
-			}
-			if diag.cause == "" || diag.fix == "" {
-				t.Errorf("abortDiagnosis(%v) = %+v, want both a cause and a fix", tt.command, diag)
-			}
-		})
-	}
-}
-
-// TestAbortDiagnosis_IgnoresANonExitError keeps a start failure out of the
-// population: it carries no wait status, so claiming a heap exhaustion would
-// send the operator after the wrong thing.
-func TestAbortDiagnosis_IgnoresANonExitError(t *testing.T) {
-	t.Parallel()
-
-	if _, ok := abortDiagnosis(errors.New("fork/exec: no such file or directory")); ok {
-		t.Error("abortDiagnosis(non-ExitError) ok = true, want false")
+	for code, want := range map[int]bool{134: true, 1: false, 133: false, 0: false, noExitCode: false} {
+		diag, got := abortDiagnosis(code)
+		if got != want {
+			t.Errorf("abortDiagnosis(%d) ok = %v, want %v", code, got, want)
+		}
+		if got && (diag.cause == "" || diag.fix == "") {
+			t.Errorf("abortDiagnosis(%d) = %+v, want both a cause and a fix", code, diag)
+		}
 	}
 }
 
@@ -616,13 +521,7 @@ func TestAbortDiagnosis_IgnoresANonExitError(t *testing.T) {
 // smoke test reads, and the diagnosis rides as attributes. Serial: swaps slog.Default.
 func TestRunRenovateOnce_AbortedRunNamesTheHeapCause(t *testing.T) {
 	rec := capture.Default(t)
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, "sh", "-c", "exit 134")
-	}
-
-	got := runRenovateOnce(t.Context(), time.Minute, "external", runPayload{}, runner).outcome
-
-	if got != runFailed {
+	if got := runRenovateOnce(t.Context(), time.Minute, "external", testLaunch(t, launch{}), shell("exit 134")).outcome; got != runFailed {
 		t.Fatalf("runRenovateOnce().outcome = %v, want runFailed", got)
 	}
 	if got := rec.CountLevel(slog.LevelError, "renovate run failed"); got != 1 {
@@ -640,47 +539,30 @@ func TestRunRenovateOnce_AbortedRunNamesTheHeapCause(t *testing.T) {
 }
 
 // TestRepositoryErrorDiagnosis covers exitCodeForErrors' codes 3 to 8 and
-// keeps Renovate's plain failure (1), its config parse error (2) and an abort
-// out of that population.
+// keeps Renovate's plain failure (1), its config parse error (2), an abort
+// and a run with no exit code out of that population.
 func TestRepositoryErrorDiagnosis(t *testing.T) {
-	t.Parallel()
-
-	for code := range 10 {
-		t.Run(strconv.Itoa(code), func(t *testing.T) {
-			t.Parallel()
-			runErr := newTestCommand(t.Context(), "sh", "-c", "exit "+strconv.Itoa(code)).Run()
-			diag, got := repositoryErrorDiagnosis(runErr)
-			if want := code >= 3 && code <= 8; got != want {
-				t.Fatalf("repositoryErrorDiagnosis(exit %d) ok = %v, want %v", code, got, want)
-			}
-			if got && (diag.cause == "" || !strings.Contains(diag.fix, "Repository finished")) {
-				t.Errorf("repositoryErrorDiagnosis(exit %d) = %+v, want a cause and a fix naming 'Repository finished'", code, diag)
-			}
-		})
-	}
-	if _, ok := repositoryErrorDiagnosis(errors.New("fork/exec: no such file or directory")); ok {
-		t.Error("repositoryErrorDiagnosis(non-ExitError) ok = true, want false")
+	for code := noExitCode; code < 10; code++ {
+		diag, got := repositoryErrorDiagnosis(code)
+		if want := code >= 3 && code <= 8; got != want {
+			t.Errorf("repositoryErrorDiagnosis(%d) ok = %v, want %v", code, got, want)
+		}
+		if got && (diag.cause == "" || !strings.Contains(diag.fix, "Repository finished")) {
+			t.Errorf("repositoryErrorDiagnosis(%d) = %+v, want a cause and a fix naming 'Repository finished'", code, diag)
+		}
 	}
 }
 
 // TestRunRenovateOnce_RefusedCloneIsARepositoryError pins how a refused clone,
 // which exitCodeForErrors turns into exit 7, reaches the executor: as a
-// repository error carrying Renovate's error, with no failure line written,
+// repository error carrying Renovate's exit, with no failure line written,
 // because only the executor knows whether the run is still tolerated.
 // Serial: swaps slog.Default.
 func TestRunRenovateOnce_RefusedCloneIsARepositoryError(t *testing.T) {
 	rec := capture.Default(t)
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, "sh", "-c", "exit 7")
-	}
-
-	got := runRenovateOnce(t.Context(), time.Minute, "external", runPayload{}, runner)
-
-	if got.outcome != runRepositoryError || got.exitCode != 7 {
-		t.Fatalf("runRenovateOnce() = %+v, want runRepositoryError with exit code 7", got)
-	}
-	if diag, ok := repositoryErrorDiagnosis(got.err); !ok || !strings.Contains(diag.cause, "external host error") {
-		t.Errorf("result error %v diagnoses as (%+v, %v), want the external host error", got.err, diag, ok)
+	got := runRenovateOnce(t.Context(), time.Minute, "external", testLaunch(t, launch{}), shell("exit 7"))
+	if got.outcome != runRepositoryError || got.exitCode != 7 || got.err == nil || got.err.Error() != "exit status 7" {
+		t.Fatalf("runRenovateOnce() = %+v, want runRepositoryError with exit code 7 and its exit status", got)
 	}
 	if n := rec.CountLevel(slog.LevelWarn, ""); n != 0 {
 		t.Errorf("WARN records = %d, want 0; captured: %v", n, rec.Messages())
@@ -695,13 +577,7 @@ func TestRunRenovateOnce_RefusedCloneIsARepositoryError(t *testing.T) {
 // signal.
 func TestRunRenovateOnce_OrdinaryFailureCarriesNoDiagnosis(t *testing.T) {
 	rec := capture.Default(t)
-	runner := func(ctx context.Context, _ string, _ ...string) *scheduler.Command {
-		return newTestCommand(ctx, "false")
-	}
-
-	got := runRenovateOnce(t.Context(), time.Minute, "external", runPayload{}, runner).outcome
-
-	if got != runFailed {
+	if got := runRenovateOnce(t.Context(), time.Minute, "external", testLaunch(t, launch{}), shell("exit 1")).outcome; got != runFailed {
 		t.Fatalf("runRenovateOnce().outcome = %v, want runFailed", got)
 	}
 	if got := rec.CountLevel(slog.LevelError, "renovate run failed"); got != 1 {

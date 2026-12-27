@@ -36,6 +36,7 @@ var (
 	runResults = []string{
 		resultComplete, resultFailed, resultAborted, resultTimedOut, resultStartFailed,
 		resultRepositoryError, resultTokenUnavailable, resultTokenFailed, resultPreflightFailed, resultContained,
+		resultDiscoveryFailed, resultDiscoveryEmpty,
 	}
 )
 
@@ -83,18 +84,18 @@ func newRunMetrics(reg *measure.Registry, mode, auth string, boot runBoot) *runM
 	}
 	m := &runMetrics{
 		runs: measure.NewLabeledCounter("runs_total",
-			"Completed runs by scope and how they ended.", measure.UnitCount, []string{keyScope, "result"},
+			"Completed runs by scope and how they ended.", measure.UnitCount, []string{keyScope, keyResult},
 			measure.WithSeed(runSeeds...)),
 		lastOK: measure.NewLabeledGauge("last_run_ok",
 			"1 when the scope's last completed run passed, a tolerated failure included, else 0.", measure.UnitNone, scope),
 		lastResult: measure.NewStateSet("last_run_result",
-			"1 for how the scope's last completed run ended, 0 for the other results.", []string{keyScope, "result"}, runResults),
+			"1 for how the scope's last completed run ended, 0 for the other results.", []string{keyScope, keyResult}, runResults),
 		lastExitCode: measure.NewLabeledGauge("last_run_exit_code",
 			"Renovate's exit code in the scope's last completed run; -1 when Renovate did not run or a signal ended it.", measure.UnitNone, scope),
 		lastRun: measure.NewLabeledGauge("last_run_timestamp_seconds",
 			"Unix time the scope's last completed run ended.", measure.UnitSeconds, scope),
 		lastSuccess: measure.NewLabeledGauge("last_success_timestamp_seconds",
-			"Unix time the scope's last complete run ended; for the full scope, read back from RENOVATE_BASE_DIR after a restart.", measure.UnitSeconds, scope),
+			"Unix time the scope's last complete run ended; for the full scope, read back from the state directory after a restart.", measure.UnitSeconds, scope),
 		lastDuration: measure.NewLabeledGauge("last_run_duration_seconds",
 			"How long the scope's last completed run took.", measure.UnitSeconds, scope),
 		failingSince: measure.NewLabeledGauge("failing_since_timestamp_seconds",
@@ -137,13 +138,11 @@ func (m *runMetrics) setDeadline(lastSuccess time.Time) {
 }
 
 // newMetricsRegistry builds the registry the metrics page serves, seeded from
-// the completed-run stamp, with the run deadline gap after the last complete
-// full run. alert_parity_test.go builds it the same way.
-func newMetricsRegistry(mode, auth string, completed *scheduler.Stamp, gap time.Duration) (*measure.Registry, *runMetrics) {
+// boot. alert_parity_test.go builds it the same way.
+func newMetricsRegistry(mode, auth string, boot runBoot) (*measure.Registry, *runMetrics) {
 	reg := measure.NewRegistry(metricsPrefix)
 	registerBuildInfo(reg)
-	last, known := completed.Last()
-	return reg, newRunMetrics(reg, mode, auth, runBoot{start: time.Now(), last: last, known: known, gap: gap})
+	return reg, newRunMetrics(reg, mode, auth, boot)
 }
 
 // registerBuildInfo serves build_info at 1, labelled with the release this

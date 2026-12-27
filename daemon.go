@@ -8,12 +8,16 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
+	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/ownersock"
 	"github.com/cplieger/go/scheduler/v3"
@@ -21,7 +25,7 @@ import (
 )
 
 const (
-	containmentLostReason = "failed: run process group survived its stop; scheduler halting"
+	containmentLostReason = "failed: a run's processes were not proven gone; scheduler halting"
 	queueCapacity         = 16
 	// The built-in schedule's trigger names; docs/monitoring.md publishes them.
 	triggerStartup  = "startup"
@@ -39,52 +43,70 @@ const (
 type daemon struct {
 	queue *trigger.Queue[runPayload]
 	// status is the verdict /healthz serves and the health file mirrors.
-	status   *health.Status
-	verifier *baseDirVerifier
-	stamp    *scheduler.Stamp
+	status *health.Status
+	gate   *fsGate
+	// uids is the repository UID table, reached only through functions gate
+	// runs (uidTable).
+	uids  *uidTable
+	stamp *scheduler.Stamp
 	// completed records every complete full run, to seed metrics after a restart.
 	completed *scheduler.Stamp
 	metrics   *runMetrics
-	tokens    *creds.AppSource // nil: Renovate uses its own RENOVATE_TOKEN
-	app       *appConfig       // the settings tokens was built from, to rebuild it after a reinstall
-	newCmd    scheduler.CommandRunner
-	runOnce   func(context.Context, time.Duration, string, runPayload, scheduler.CommandRunner) runResult
-	now       func() time.Time // a run's start time
-	fatal     chan error
+	app       *appConfig // nil: Renovate uses its own RENOVATE_TOKEN
+	// sourceOpts follow appSourceOptions in every request to GitHub, the
+	// token sources' and the repositories list's: a test's transport.
+	sourceOpts []forgeapi.Option
+	command    runCommand
+	runOnce    func(context.Context, time.Duration, string, *launch, runCommand) runResult
+	now        func() time.Time // a run's start time
+	fatal      chan error
 	// Only the executor accesses the failing-since times and halted. Each is the
 	// instant the first run of an unbroken series of tolerable failures counts
-	// from (authorize), zero after a good run. Full passes and scoped runs keep
+	// from (tolerate), zero after a good run. Full passes and scoped runs keep
 	// their own, so the frequent scoped runs a webhook sends cannot reset a
 	// fault only the full pass meets.
 	failingSince       time.Time
 	scopedFailingSince time.Time
 	stampPath          string
-	timeout            time.Duration
-	lease              time.Duration // runLease: the verdict age /healthz and the probe allow, 0 in external mode
+	// keepEnv is RUN_KEEP_ENV's list (keepEnv).
+	keepEnv []string
+	timeout time.Duration
+	lease   time.Duration // runLease: the verdict age /healthz and the probe allow, 0 in external mode
 	// installationID is the installation last resolved, which only the
 	// executor reads and writes.
 	installationID int64
-	// ready is /readyz's verdict: set once the base directory is verified and
+	// ready is /readyz's verdict: set once the state directory is verified and
 	// the trigger socket bound, cleared for good when shutdown starts.
-	ready  atomic.Bool
-	halted bool
+	ready atomic.Bool
+	// discovery is the worker of every pass's discovery run.
+	discovery worker
+	halted    bool
 }
 
-// newTokenSource is a seam so a test can answer runDaemon's token requests in
-// process.
-var newTokenSource = newAppSource
+// githubOptions are runDaemon's sourceOpts, a seam so a test can answer its
+// requests to GitHub in process.
+var githubOptions []forgeapi.Option
 
-func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandRunner) error {
-	warnIfRootlessCacheUnwritable()
-
+func runDaemon(ctx context.Context, socketPath string, command runCommand) error {
 	app, err := loadAppConfig(ctx)
-	var tokens *creds.AppSource
 	if err == nil && app != nil {
-		tokens, err = newTokenSource(app)
+		// Each token builds its own source; this one only checks the settings.
+		_, err = newAppSource(app, runGrant(), githubOptions...)
 	}
 	if err != nil {
 		slog.Error("github app configuration invalid", "error", err,
 			"hint", "see docs/configuration.md, 'GitHub App authentication'")
+		return daemonStopped(err)
+	}
+
+	rng, err := startSettings()
+	if err != nil {
+		return daemonStopped(err)
+	}
+
+	gate := newFSGate()
+	// Before the bind, which creates the socket's directory in runtimeRoot.
+	if err = prepareRuntimeRoot(ctx, gate); err != nil {
 		return daemonStopped(err)
 	}
 
@@ -96,11 +118,38 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 
 	// After the socket bind, so a second daemon the socket refuses leaves the
 	// live one's health file alone; NewStatus removes a stale one.
-	st := health.NewStatus(health.WithMarker(healthMarkerPath))
+	st := health.NewStatus(health.WithMarker(healthMarkerPath()))
 
-	verifier := newBaseDirVerifier()
-	if err = verifier.verify(ctx); err != nil {
-		logBaseDirError(baseDir(), err)
+	if err = prepareStateRoot(ctx, gate); err != nil {
+		_ = ln.Close()
+		return daemonStopped(err)
+	}
+	stateLock, err := lockState(ctx, gate)
+	if err != nil {
+		logDirError("state directory lock refused", stateRoot, err, lockHint(err))
+		_ = ln.Close()
+		return daemonStopped(err)
+	}
+	defer func() { _ = stateLock.Close() }()
+	states := repoStateRoot
+	if err = gate.do(ctx, func(context.Context) error { return prepareRepoStateRoot(states) }); err != nil {
+		logDirError("repository state directory preflight failed", states, err,
+			"drs keeps each repository's state in "+states+", a folder it owns with mode 0711 on the volume beside "+stateRoot)
+		_ = ln.Close()
+		return daemonStopped(err)
+	}
+	var uids *uidTable
+	tablePath := uidTablePath()
+	if err = gate.do(ctx, func(ctx context.Context) error {
+		var loadErr error
+		uids, loadErr = loadUIDTable(ctx, tablePath, rng, func(ctx context.Context, uid uint32) error {
+			w := newWorker(uid)
+			return ensureRepoState(ctx, w.uid, w.gid, true)
+		})
+		return loadErr
+	}); err != nil {
+		slog.Error("UID table refused", "path", tablePath, "error", err,
+			"hint", "uids.json must give each repository ID one of RUN_UID_RANGE's repository UIDs, each once; drs refuses any other table rather than guess")
 		_ = ln.Close()
 		return daemonStopped(err)
 	}
@@ -108,29 +157,43 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	interval, scheduleEnabled := loadInterval()
 	runTimeout := loadRunTimeout()
 
-	stamp := scheduler.NewStamp(stampPath())
-	last := stamp.LastRun(scheduler.RetryFailed)
+	stamp, completed := scheduler.NewStamp(stampPath()), scheduler.NewStamp(completedStampPath())
+	last, boot, err := readStamps(ctx, gate, stamp, completed)
+	if err != nil {
+		logStateDirError(err)
+		_ = ln.Close()
+		return daemonStopped(err)
+	}
 
 	logAuthMode(app)
+	keep := keepEnv()
+	if app != nil {
+		own := os.Environ()
+		left, flags := envNotes(own, runEnvironment(worker{}, true, "", keep, own, nil, nil), false)
+		logRunEnv("drs's environment", slog.LevelInfo, left, flags)
+	}
 	var installationID int64
 	if app != nil {
 		installationID = app.installationID
 	}
 
-	completed := scheduler.NewStamp(completedStampPath())
 	// One lease for /healthz, the probe and the run deadline's gap.
-	lease := runLease(interval, scheduleEnabled, runTimeout, app != nil)
-	reg, metrics := newMetricsRegistry(modeName(scheduleEnabled), authName(app), completed, lease)
+	lease := runLease(interval, scheduleEnabled, runTimeout)
+	boot.start, boot.gap = time.Now(), lease
+	reg, metrics := newMetricsRegistry(modeName(scheduleEnabled), authName(app), boot)
 	d := &daemon{
 		queue:          trigger.NewQueue[runPayload](queueCapacity),
 		status:         st,
-		verifier:       verifier,
+		gate:           gate,
+		uids:           uids,
+		discovery:      newWorker(rng.first),
+		keepEnv:        keep,
 		stamp:          stamp,
 		completed:      completed,
 		metrics:        metrics,
-		tokens:         tokens,
 		app:            app,
-		newCmd:         newCmd,
+		sourceOpts:     githubOptions,
+		command:        command,
 		runOnce:        runRenovateOnce,
 		now:            time.Now,
 		stampPath:      stampPath(),
@@ -140,8 +203,6 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 		fatal:          make(chan error, 1),
 	}
 	d.ready.Store(true)
-	// /healthz reads the daemon's own lease, the one its rate-limit wait
-	// refreshes on, so the two cannot disagree.
 	stopOps, err := serveOps(ctx, metricsListenAddr(), allowedHosts(), reg, newHealthz(st, d.lease), newReadyz(&d.ready))
 	if err != nil {
 		slog.Error("cannot start the ops listener", "error", err)
@@ -153,10 +214,72 @@ func runDaemon(ctx context.Context, socketPath string, newCmd scheduler.CommandR
 	return d.run(ctx, ln, socketPath, interval, scheduleEnabled, last)
 }
 
-// run serves until ctx ends; last is stamp.LastRun(scheduler.RetryFailed):
-// zero for no good scheduled run, now for one dated in the future.
-func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last time.Time) error {
-	due := startupDue(last, interval)
+// lockState takes the state directory's lease, which the daemon holds for its
+// life, so two daemons on one volume never hand one UID to two repositories.
+func lockState(ctx context.Context, gate *fsGate) (*filesafe.Lease, error) {
+	path := filepath.Join(stateRoot, stateLockName)
+	var lease *filesafe.Lease
+	if err := gate.do(ctx, func(context.Context) error {
+		var err error
+		lease, err = filesafe.TryLease(path)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return lease, nil
+}
+
+// lastRun is the last-run stamp as the boot read it, as scheduler's
+// LastRun(RetryFailed) answers: zero without a good record, else recorded is
+// its own time and from that time dated no later than the read.
+type lastRun struct{ from, recorded time.Time }
+
+// lockHint is the fix the lock refusal names for err.
+func lockHint(err error) string {
+	switch {
+	case errors.Is(err, filesafe.ErrLeaseHeld):
+		return "another drs holds " + stateRoot + "; give each drs container a /data volume of its own"
+	case errors.Is(err, filesafe.ErrRaced):
+		return "the lock file was replaced while drs locked it; only drs may write " + stateRoot + ", then restart drs to take the lock"
+	default:
+		return "drs keeps its lock file " + stateLockName + " in " + stateRoot + ", a regular file it owns"
+	}
+}
+
+// readStamps reads each stamp once, through gate, so the daemon is never
+// ready on a state volume that stopped answering, and both times of last
+// come from one record. Each record is dated no later than the read, so one
+// from a clock that ran ahead pushes out neither the schedule nor the run
+// deadline.
+func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.Stamp) (lastRun, runBoot, error) {
+	var rec scheduler.RunRecord
+	var known bool
+	var boot runBoot
+	var read time.Time
+	if err := gate.do(ctx, func(context.Context) error {
+		rec, known = stamp.Last()
+		boot.last, boot.known = completed.Last()
+		read = time.Now()
+		return nil
+	}); err != nil {
+		return lastRun{}, runBoot{}, err
+	}
+	var last lastRun
+	if known && rec.OK {
+		last = lastRun{from: rec.Time, recorded: rec.Time}
+	}
+	if last.from.After(read) {
+		last.from = read
+	}
+	if boot.last.Time.After(read) {
+		boot.last.Time = read
+	}
+	return last, boot, nil
+}
+
+// run serves until ctx ends, its schedule counting from last.from.
+func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last lastRun) error {
+	due := startupDue(last.from, interval)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, abort := context.WithCancelCause(ctx)
@@ -184,20 +307,19 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 	served := make(chan struct{})
 	go func() { defer close(served); _ = srv.Serve(ctx, ln) }()
 
-	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, last, due)
+	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, last.from, due)
 
 	if scheduleEnabled {
 		slog.Info("container started", "mode", "built-in", "interval", interval,
-			"timeout", d.timeout, "base_dir", baseDir(), "socket", socketPath,
+			"timeout", d.timeout, "state_dir", stateRoot, "socket", socketPath,
 			"startup_run", due)
 		if !due {
-			rec, _ := d.stamp.Last()
 			slog.Info("startup run skipped: the last scheduled run succeeded within the interval",
-				"last_success", rec.Time, "interval", interval)
+				"last_success", last.recorded, "counted_from", last.from, "interval", interval)
 		}
 	} else {
 		slog.Info("container started", "mode", "external",
-			"timeout", d.timeout, "base_dir", baseDir(), "socket", socketPath)
+			"timeout", d.timeout, "state_dir", stateRoot, "socket", socketPath)
 	}
 
 	var fatalErr error
@@ -285,7 +407,7 @@ func (d *daemon) runJobs(shutdownCtx context.Context) {
 	for j := range d.queue.Jobs() {
 		switch {
 		case d.halted:
-			slog.Warn("run cancelled: a prior run's process group survived its stop",
+			slog.Warn("run cancelled: a prior run's processes were not proven gone",
 				"trigger", j.Trigger, "repos", j.Payload.Repos)
 			j.Finish(trigger.Result{OK: false, Reason: containmentLostReason})
 		case shutdownCtx.Err() != nil:
@@ -310,61 +432,32 @@ func (d *daemon) execute(runCtx context.Context, shutdown <-chan struct{}, j *tr
 	j.Start()
 	start := d.now()
 
-	dir := baseDirForEnv(j.Payload.Env)
-	if err := d.verifier.verifyAt(runCtx, dir); err != nil {
-		logBaseDirError(dir, err)
-		// The stamp shares the probed directory, so a timeout cannot safely write it.
-		if !errors.Is(err, context.DeadlineExceeded) {
-			d.recordScheduled(j.Trigger, false)
-		}
-		d.finish(j, start, runVerdict{result: resultPreflightFailed, reason: "base directory preflight failed", exitCode: noExitCode})
+	if err := d.gate.verify(runCtx); err != nil {
+		// The stamps live in the directory that failed its probe, so none is written.
+		logStateDirError(err)
+		d.finish(j, start, runVerdict{result: resultPreflightFailed, reason: "state directory preflight failed", exitCode: noExitCode})
 		return
 	}
 
-	p, timeout, failStart, authorized := d.authorize(runCtx, shutdown, j, start)
-	if !authorized {
-		return
-	}
+	d.runPass(runCtx, shutdown, j, start)
+}
 
-	if stopping(shutdown) {
-		cancelJobForShutdown(j, "preflight", time.Since(start))
-		return
-	}
-
-	res := d.runOnce(runCtx, timeout, j.Trigger, p, d.newCmd)
-	if res.outcome == runContained {
-		d.halted = true
-		// A contained scheduled run leaves the next boot due.
-		d.recordScheduled(j.Trigger, false)
-		slog.Error("halting run admission: renovate run process group survived its stop",
-			"trigger", j.Trigger)
-		d.finish(j, start, runVerdict{result: resultContained, reason: containmentLostReason, exitCode: res.exitCode})
-		d.fatal <- res.err
-		return
-	}
-	ok := res.outcome == runComplete
-	tolerated := false
-	if res.outcome == runRepositoryError {
-		var failing time.Duration
-		tolerated, failing = d.tolerate(j, failStart)
-		logRepositoryError(runCtx, j, res, failing, tolerated)
-	}
-	if ok {
-		d.recovered(j)
-	}
-	// The stamp keeps the real result, so a restart during an outage retries at boot.
-	d.recordScheduled(j.Trigger, ok)
-	reason := failureReason(res.outcome, timeout, timeout < d.timeout)
-	if tolerated {
-		reason = toleratedReason
-	}
-	d.finish(j, start, runVerdict{
-		result: resultOf(res), reason: reason, exitCode: res.exitCode, ok: ok || tolerated, tolerated: tolerated,
-	})
+// contain halts run admission after res, a run whose processes were not
+// proven gone, and finishes j with counts, its pass's: the daemon then stops
+// with res's error.
+func (d *daemon) contain(j *trigger.Job[runPayload], start time.Time, res runResult, counts []any) {
+	d.halted = true
+	// A contained scheduled run leaves the next boot due.
+	d.recordScheduled(j.Trigger, false)
+	slog.Error("halting run admission: a run's processes were not proven gone",
+		"trigger", j.Trigger, "error", res.err)
+	d.finish(j, start, runVerdict{result: resultContained, reason: containmentLostReason, exitCode: res.exitCode, counts: counts})
+	d.fatal <- res.err
 }
 
 // Completed-run results, the `result` field of the run finished record.
 const (
+	keyResult              = "result"
 	resultComplete         = "complete"
 	resultFailed           = "failed"
 	resultAborted          = "aborted"
@@ -403,10 +496,12 @@ func resultOf(res runResult) string {
 }
 
 // runVerdict is how a completed run ended. ok is the verdict the run client
-// reports, so a tolerated failure is ok.
+// reports, so a tolerated failure is ok; counts are its pass's repository
+// counts, attributes of its record.
 type runVerdict struct {
 	result    string
 	reason    string
+	counts    []any
 	exitCode  int
 	ok        bool
 	tolerated bool
@@ -429,9 +524,11 @@ func (d *daemon) finish(j *trigger.Job[runPayload], start time.Time, v runVerdic
 		d.recordComplete()
 	}
 	d.metrics.observe(scope, v, elapsed, at, *d.failingSinceFor(j))
-	slog.Info(runFinishedMsg, "trigger", j.Trigger, keyScope, scope, "result", v.result,
+	slog.Info(runFinishedMsg, append([]any{
+		"trigger", j.Trigger, keyScope, scope, keyResult, v.result,
 		"ok", boolDigit(v.ok), "tolerated", boolDigit(v.tolerated),
-		"exit_code", v.exitCode, "duration_ms", elapsed.Milliseconds())
+		"exit_code", v.exitCode, "duration_ms", elapsed.Milliseconds(),
+	}, v.counts...)...)
 	j.Finish(trigger.Result{OK: v.ok, Duration: elapsed, Reason: v.reason})
 }
 
@@ -460,8 +557,8 @@ func authName(app *appConfig) string {
 // starts from it after a restart. Failures are not recorded: they would
 // erase the last success the record seeds.
 func (d *daemon) recordComplete() {
-	if err := d.completed.Record(true); err != nil {
-		slog.Warn("cannot record the complete run; the last-success metric restarts at 0",
+	if err := d.gate.record(d.completed, true); err != nil {
+		slog.Warn("cannot record the complete run; after a restart the last-success metric starts from the last record the volume kept",
 			"path", completedStampPath(), "error", err)
 	}
 }
@@ -483,9 +580,9 @@ func (d *daemon) failingSinceFor(j *trigger.Job[runPayload]) *time.Time {
 
 // tolerate reports whether a failure an outage can cause passes as a warning
 // (the first of a series, and any within failureGrace of the series' start)
-// and how long runs have failed. start is the instant this run's failures
-// count from (authorize). A tolerated failure keeps health's state
-// (keepHealth).
+// and how long runs have failed. start is the instant this job's failures
+// count from: its start, or the end of its last rate-limit wait. A tolerated
+// failure keeps health's state (keepHealth).
 func (d *daemon) tolerate(j *trigger.Job[runPayload], start time.Time) (tolerated bool, failingFor time.Duration) {
 	since := d.failingSinceFor(j)
 	first := since.IsZero()
@@ -505,11 +602,12 @@ func failureLevel(tolerated bool) slog.Level {
 	return slog.LevelError
 }
 
-func logRepositoryError(ctx context.Context, j *trigger.Job[runPayload], res runResult, failing time.Duration, tolerated bool) {
-	diag, _ := repositoryErrorDiagnosis(res.err)
-	slog.Log(ctx, failureLevel(tolerated), "renovate run ended in a repository error",
+func logRepositoryError(ctx context.Context, j *trigger.Job[runPayload], res runResult, failing time.Duration, tolerated bool, attrs ...any) {
+	diag, _ := repositoryErrorDiagnosis(res.exitCode)
+	slog.Log(ctx, failureLevel(tolerated), "renovate run ended in a repository error", append([]any{
 		"trigger", j.Trigger, "duration_ms", res.duration.Milliseconds(), "error", res.err,
-		"likely_cause", diag.cause, "fix", diag.fix, "failing_for", failing)
+		"likely_cause", diag.cause, "fix", diag.fix, "failing_for", failing,
+	}, attrs...)...)
 }
 
 // recovered ends the job's series of tolerable failures at a good run.
@@ -533,122 +631,48 @@ func (d *daemon) keepHealth() {
 
 const mintFailedReason = "failed: no GitHub App installation token (see the container log stream)"
 
-// authorize returns the job's payload, its run timeout, and the instant the
-// run's failures count from in failureGrace (tolerate). In App mode the
-// payload carries a fresh installation token and the timeout ends before it
-// does; a rate-limited mint delays the run until the App source's wait has
-// passed, and a first failure after that wait counts from its end. On any
-// other mint failure, or a shutdown during the wait, it finishes the job and
-// returns false.
-func (d *daemon) authorize(ctx context.Context, shutdown <-chan struct{}, j *trigger.Job[runPayload], start time.Time) (runPayload, time.Duration, time.Time, bool) {
-	p := j.Payload
-	if d.tokens == nil {
-		return p, d.timeout, start, true
-	}
-	failStart := start
-	tok, timeout, err := d.runToken(ctx)
-	for wait := rateLimitWait(err); wait > 0; wait = rateLimitWait(err) {
-		slog.Warn("renovate run delayed: github app token rate-limited", "trigger", j.Trigger, "error", err,
-			"retry_after", wait)
-		if !d.waitOutRateLimit(shutdown, wait) {
-			cancelJobForShutdown(j, "token wait", time.Since(start))
-			return p, 0, failStart, false
-		}
-		failStart = time.Now()
-		tok, timeout, err = d.runToken(ctx)
-	}
-	if err != nil {
-		d.recordScheduled(j.Trigger, false)
-		if !transientMintError(err) {
-			slog.Error("github app token request failed", "trigger", j.Trigger, "error", err, "hint", mintHint(err))
-			d.finish(j, start, runVerdict{result: resultTokenFailed, reason: mintFailedReason, exitCode: noExitCode})
-			return p, 0, failStart, false
-		}
-		tolerated, failing := d.tolerate(j, failStart)
-		slog.Log(ctx, failureLevel(tolerated), "renovate run skipped: github app token unavailable",
-			"trigger", j.Trigger, "error", err, "failing_for", failing)
-		v := runVerdict{result: resultTokenUnavailable, reason: mintFailedReason, exitCode: noExitCode}
-		if tolerated {
-			v.reason, v.ok, v.tolerated = toleratedReason, true, true
-		}
-		d.finish(j, start, v)
-		return p, 0, failStart, false
-	}
-	slog.Info("github app installation token issued", "trigger", j.Trigger,
-		"installation_id", d.installationID, "expires_at", tok.Expiry)
-	if timeout < d.timeout {
-		slog.Info("run timeout capped to the installation token's life", "trigger", j.Trigger,
-			"run_timeout", d.timeout, "effective", timeout)
-	}
-	p.Env = withRenovateToken(p.Env, tok.Token.Reveal())
-	return p, timeout, failStart, true
+// appToken is one run's installation token, minted by a source of its own
+// so that revoke ends exactly it.
+type appToken struct {
+	expiry time.Time // installationTokenLife from its request
+	src    *creds.AppSource
+	token  string
 }
 
-// runToken mints the run's token and answers it with the run timeout that
-// ends before it does, then logs the installation it was minted for when that
-// differs from the last one, such as a reinstall's; the ID is read after the
-// mint, which is what looks the installation up. A source a reinstall ended
-// is rebuilt once from d.app and minted on again; only the executor calls
-// runToken, so the swap takes no lock.
-func (d *daemon) runToken(ctx context.Context) (creds.InstallationToken, time.Duration, error) {
+// revoke ends t at GitHub once its run is over. A token whose revoke fails
+// still ends at its expiry, past its run's end (repoTimeout).
+func (t appToken) revoke(trig string) {
+	if t.src == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), revokeBudget)
+	defer cancel()
+	if err := t.src.Revoke(ctx); err != nil {
+		slog.Warn("github app installation token not revoked; it ends at its expiry",
+			"trigger", trig, "expires_at", t.expiry, "error", err)
+	}
+}
+
+// mintFrom mints a token from src, which looks the installation up first.
+// It logs the installation when that differs from the last one, such as a
+// reinstall's; only the executor calls it.
+func (d *daemon) mintFrom(ctx context.Context, trig string, src *creds.AppSource) (appToken, error) {
+	id, err := src.Resolve(ctx)
+	if err != nil {
+		return appToken{}, err
+	}
 	asked := time.Now()
-	tok, err := d.tokens.Mint(ctx)
-	if fe, ok := errors.AsType[*forgeapi.Error](err); ok && fe.Code == forgeapi.CodeCredentialChanged {
-		rebuilt, buildErr := newTokenSource(d.app)
-		if buildErr != nil {
-			return creds.InstallationToken{}, 0, buildErr
-		}
-		d.tokens = rebuilt
-		asked = time.Now()
-		tok, err = d.tokens.Mint(ctx)
-	}
+	token, err := src.Token(ctx)
 	if err != nil {
-		return creds.InstallationToken{}, 0, err
+		return appToken{}, err
 	}
-	id, err := d.tokens.Resolve(ctx)
-	if err != nil {
-		return creds.InstallationToken{}, 0, err
-	}
+	tok := appToken{src: src, token: token, expiry: asked.Add(installationTokenLife)}
 	if id != d.installationID {
 		slog.Info("github app installation resolved", "installation_id", id)
 		d.installationID = id
 	}
-	expiry := tok.Expiry
-	if local := asked.Add(installationTokenLife); local.Before(expiry) {
-		expiry = local
-	}
-	timeout, err := runTimeoutFor(d.timeout, expiry)
-	if err != nil {
-		return creds.InstallationToken{}, 0, err
-	}
-	return tok, timeout, nil
-}
-
-// waitOutRateLimit reports whether wait passed before shutdown closed. It
-// calls keepHealth at the start, every half lease and at the end, because the
-// lease counts from the last healthy Set: GitHub's wait can outlast it, and
-// the run after the wait needs a fresh one to finish inside the lease.
-func (d *daemon) waitOutRateLimit(shutdown <-chan struct{}, wait time.Duration) bool {
-	d.keepHealth()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	var refresh <-chan time.Time
-	if period := d.lease / 2; period > 0 {
-		ticker := time.NewTicker(period)
-		defer ticker.Stop()
-		refresh = ticker.C
-	}
-	for {
-		select {
-		case <-timer.C:
-			d.keepHealth()
-			return true
-		case <-shutdown:
-			return false
-		case <-refresh:
-			d.keepHealth()
-		}
-	}
+	slog.Info("github app installation token issued", "trigger", trig, "installation_id", id, "expires_at", tok.expiry)
+	return tok, nil
 }
 
 // stopping reports whether shutdown has closed, without waiting.
@@ -661,17 +685,14 @@ func stopping(shutdown <-chan struct{}) bool {
 	}
 }
 
-// failureReason is the job result's reason for outcome. tokenCapped says the
-// run's timeout is the installation token's life rather than RUN_TIMEOUT.
-func failureReason(outcome runOutcome, timeout time.Duration, tokenCapped bool) string {
+// failureReason is the job result's reason for outcome; for a timeout, limit
+// names the bound that stopped the run and bound is its length.
+func failureReason(outcome runOutcome, limit string, bound time.Duration) string {
 	switch outcome {
 	case runStartFailed:
 		return "failed: renovate could not be started (see the container log stream)"
 	case runTimedOut:
-		if tokenCapped {
-			return fmt.Sprintf("failed: run exceeded the GitHub App installation token's life (%s)", timeout)
-		}
-		return fmt.Sprintf("failed: run exceeded RUN_TIMEOUT (%s)", timeout)
+		return fmt.Sprintf("failed: run exceeded %s (%s)", limit, bound)
 	case runRepositoryError:
 		return escalatedReason
 	default:
@@ -686,8 +707,71 @@ func (d *daemon) recordScheduled(trig string, ok bool) {
 	if trig != triggerStartup && trig != triggerInterval {
 		return
 	}
-	if err := d.stamp.Record(ok); err != nil {
-		slog.Warn("cannot record the run outcome; next boot fires a startup run",
+	if err := d.gate.record(d.stamp, ok); err != nil {
+		slog.Warn("cannot record the run outcome; the next boot judges the schedule by the last record the volume kept",
 			"path", d.stampPath, "error", err)
 	}
+}
+
+// Renovate settings drs reads from its own environment at start.
+const (
+	envRenovatePlatform  = "RENOVATE_PLATFORM"
+	envWriteDiscovered   = "RENOVATE_WRITE_DISCOVERED_REPOS"
+	errLocalPlatformText = "RENOVATE_PLATFORM=local is not supported: drs runs each repository a platform lists on its own, and Renovate's local platform takes no repositories list"
+)
+
+// startSettings checks drs's environment for Renovate (checkRenovateEnv),
+// then reads RUN_UID_RANGE; it logs a refusal with its hint.
+func startSettings() (uidRange, error) {
+	if err := checkRenovateEnv(); err != nil {
+		return uidRange{}, err
+	}
+	rng, err := loadUIDRange()
+	if err != nil {
+		slog.Error("RUN_UID_RANGE refused", "error", err,
+			"hint", "set RUN_UID_RANGE to UIDs no account of the image uses, such as the default "+defaultUIDRange)
+	}
+	return rng, err
+}
+
+// checkRenovateEnv refuses Renovate's local platform in drs's environment
+// and warns when that environment sets writeDiscoveredRepos, which drs sets
+// itself (its discovery run). A config file's values are Renovate's to
+// read, so the docs carry them.
+func checkRenovateEnv() error {
+	if os.Getenv(envRenovatePlatform) == "local" {
+		err := errors.New(errLocalPlatformText)
+		slog.Error("RENOVATE_PLATFORM refused", "error", err,
+			"hint", "drs schedules a platform's repositories; run Renovate itself in a local checkout")
+		return err
+	}
+	if _, set := os.LookupEnv(envWriteDiscovered); set {
+		slog.Warn("drs sets this setting itself: its discovery run writes the list, then every listed repository runs",
+			"setting", envWriteDiscovered, "fix", "remove it")
+	}
+	return nil
+}
+
+// logRunEnv names source's variables envNotes gives, by name alone: at
+// level, those runs do not inherit (left); RENOVATE_TOKEN, which App mode
+// replaces; and each listed variable classify flags, which runs get.
+func logRunEnv(source string, level slog.Level, left []string, flags []envFlag) {
+	if len(left) > 0 {
+		slog.Log(context.Background(), level, "renovate runs do not inherit these variables",
+			"source", source, "settings", left, "fix", "list a name in "+envRunKeepEnv+" to pass it to every run")
+	}
+	for _, f := range flags {
+		if f.name == envRenovateToken {
+			slog.Warn("renovate runs do not get this variable",
+				"source", source, "setting", f.name, "holds", f.holds, "fix", "remove it")
+			continue
+		}
+		slog.Warn("a variable RUN_KEEP_ENV names is passed to renovate runs: each repository's code can read it",
+			"source", source, "setting", f.name, "holds", f.holds)
+	}
+}
+
+// setsKey reports whether env sets key.
+func setsKey(env []string, key string) bool {
+	return slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, key+"=") })
 }

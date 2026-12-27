@@ -35,7 +35,7 @@ func setProxyEnv(t *testing.T, env map[string]string) {
 			t.Fatalf("os.Unsetenv(%s) error = %v", name, err)
 		}
 	}
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	t.Setenv(envAppID, "4242")
 	t.Setenv(envAppInstallationID, "77")
 	t.Setenv(envAppKeyFile, writeKeyFile(t, false))
@@ -273,10 +273,10 @@ func TestLoadAppConfig_ProxyCredentialsNeverReachALogOnAFailedMint(t *testing.T)
 	var mu sync.Mutex
 	capture.SwapDefault(t, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
-	d.tokens = proxiedSource(t)
+	d.app, d.sourceOpts = loadProxyConfig(t), proxiedOptions
 	d.installationID = testInstallation
 
-	_, err := d.tokens.Mint(t.Context())
+	_, err := proxiedSource(t).Token(t.Context())
 	j := newJob("interval", nil, nil)
 	d.execute(t.Context(), t.Context().Done(), j)
 	<-j.Result()
@@ -285,7 +285,7 @@ func TestLoadAppConfig_ProxyCredentialsNeverReachALogOnAFailedMint(t *testing.T)
 		t.Fatal("the proxy saw no credentials, so the test did not reach it")
 	}
 	if err == nil || strings.Contains(err.Error(), proxyPassword) {
-		t.Errorf("Mint() error = %v, want a failure that does not quote the proxy's password", err)
+		t.Errorf("Token() error = %v, want a failure that does not quote the proxy's password", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -353,11 +353,15 @@ func loadProxyConfig(t *testing.T) *appConfig {
 	return app
 }
 
-// proxiedSource is t's App source, built as production builds it, with one
-// attempt so a refused tunnel fails at once.
+// proxiedOptions give a source one attempt, so a refused tunnel fails at
+// once.
+var proxiedOptions = []forgeapi.Option{forgeapi.WithRetries(0), forgeapi.WithOperationTimeout(10 * time.Second)}
+
+// proxiedSource is t's App source, built as production builds it, with
+// proxiedOptions.
 func proxiedSource(t *testing.T) *creds.AppSource {
 	t.Helper()
-	src, err := newAppSource(loadProxyConfig(t), forgeapi.WithRetries(0), forgeapi.WithOperationTimeout(10*time.Second))
+	src, err := newAppSource(loadProxyConfig(t), runGrant(), proxiedOptions...)
 	if err != nil {
 		t.Fatalf("newAppSource() error = %v", err)
 	}

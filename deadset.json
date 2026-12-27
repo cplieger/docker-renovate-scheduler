@@ -1,5 +1,5 @@
 {
   "ts": {
-    "entry_files": ["tests/forge-stub.mjs"]
+    "entry_files": ["tests/forge-stub.mjs", "tests/registry-stub.mjs", "tests/smoke-check.mjs", "tests/stub-cases.mjs"]
   }
 }

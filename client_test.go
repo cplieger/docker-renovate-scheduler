@@ -95,11 +95,13 @@ func TestRunClient_ForwardsRepositories(t *testing.T) {
 	if code := runClient(sock, []string{"owner/a", "owner/b"}); code != 0 {
 		t.Errorf("runClient() = %d, want 0", code)
 	}
-	if len(argsLog) != 1 {
-		t.Fatalf("runClient() invoked the runner %d times, want 1", len(argsLog))
+	if len(argsLog) != 2 {
+		t.Fatalf("runClient() invoked the runner %d times, want one run per repository", len(argsLog))
 	}
-	if want := []string{"renovate", "owner/a", "owner/b"}; !slices.Equal(argsLog[0], want) {
-		t.Errorf("runClient([owner/a owner/b]) child args = %v, want %v", argsLog[0], want)
+	for i, repo := range []string{"owner/a", "owner/b"} {
+		if want := []string{"renovate", "--redis-url=", "--delete-config-file=false", "--delete-additional-config-file=false", "--autodiscover=false", "--write-discovered-repos=", `RENOVATE_REPOSITORIES=["` + repo + `"]`}; !slices.Equal(argsLog[i], want) {
+			t.Errorf("runClient([owner/a owner/b]) run %d args = %v, want %v", i+1, argsLog[i], want)
+		}
 	}
 }
 

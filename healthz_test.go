@@ -63,7 +63,7 @@ func serveHealthz(t *testing.T, h http.Handler) (int, healthzBody) {
 // a failed one, and any other method gets 405.
 func TestServeMetricsServesHealthz(t *testing.T) {
 	st := health.NewStatus()
-	lease := runLease(time.Hour, true, 30*time.Minute, false)
+	lease := runLease(time.Hour, true, 30*time.Minute)
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	stop, err := serveOps(ctx, addr, nil, measure.NewRegistry(metricsPrefix), newHealthz(st, lease), newReadyz(new(atomic.Bool)))
@@ -200,26 +200,20 @@ func TestHealthzNamesEachFault(t *testing.T) {
 	})
 }
 
-// TestTheLeaseInAppModeCoversTheTokenRequest pins the lease to one run of the
-// work loop: in GitHub App mode a run may spend tokenMintBudget on its token
-// before RUN_TIMEOUT starts, so a good run that long ago is still healthy
-// there, while in token mode, whose runs ask for no token, it is stuck. The
-// health subcommand arms the same lease in both modes, whether or not the key
-// file is still there. Serial: it sets the environment.
-func TestTheLeaseInAppModeCoversTheTokenRequest(t *testing.T) {
+// TestTheLeaseIsTheSameInBothModes pins the lease to one job of the work
+// loop in both modes: an App pass's token requests sit inside RUN_TIMEOUT, so
+// a good run two intervals plus RUN_TIMEOUT ago is stuck in App mode as in
+// token mode. The health subcommand arms the same lease in both modes,
+// whether or not the key file is still there. Serial: it sets the environment.
+func TestTheLeaseIsTheSameInBothModes(t *testing.T) {
 	const interval, runTimeout = time.Minute, 30 * time.Minute
-	// A run that starts as the second interval ends, spends the whole token
-	// budget and then most of RUN_TIMEOUT.
-	const age = 2*interval + 2*time.Minute + runTimeout - 30*time.Second
 	for _, tc := range []struct {
-		name     string
-		app      bool
-		keyGone  bool
-		wantCode int
+		name         string
+		app, keyGone bool
 	}{
-		{name: "GitHub App mode", app: true, wantCode: http.StatusOK},
-		{name: "GitHub App mode after the key file is gone", app: true, keyGone: true, wantCode: http.StatusOK},
-		{name: "token mode", wantCode: http.StatusServiceUnavailable},
+		{name: "GitHub App mode", app: true},
+		{name: "GitHub App mode after the key file is gone", app: true, keyGone: true},
+		{name: "token mode"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("RUN_INTERVAL", interval.String())
@@ -235,17 +229,21 @@ func TestTheLeaseInAppModeCoversTheTokenRequest(t *testing.T) {
 				t.Setenv(envAppID, strconv.Itoa(testAppID))
 				t.Setenv(envAppKeyFile, key)
 			}
-			lease := runLease(interval, true, runTimeout, tc.app)
-			if got := probeLease(); got != lease {
-				t.Errorf("the health subcommand arms %v, /healthz %v: the two readers disagree", got, lease)
+			lease := runLease(interval, true, runTimeout)
+			if got := probeLease(); got != lease || lease != 2*interval+runTimeout {
+				t.Errorf("the health subcommand arms %v, /healthz %v, want both two intervals plus RUN_TIMEOUT", got, lease)
 			}
 			synctest.Test(t, func(t *testing.T) {
 				st := health.NewStatus()
 				h := newHealthz(st, lease)
 				st.Set(true)
-				time.Sleep(age)
-				if code, _ := serveHealthz(t, h); code != tc.wantCode {
-					t.Errorf("/healthz %s after a good run = %d, want %d", age, code, tc.wantCode)
+				time.Sleep(lease - time.Second)
+				if code, _ := serveHealthz(t, h); code != http.StatusOK {
+					t.Errorf("/healthz just inside the lease after a good run = %d, want 200", code)
+				}
+				time.Sleep(2 * time.Second)
+				if code, _ := serveHealthz(t, h); code != http.StatusServiceUnavailable {
+					t.Errorf("/healthz just past the lease after a good run = %d, want 503", code)
 				}
 			})
 		})
@@ -274,7 +272,7 @@ func TestHealthzAgreesWithTheHealthSubcommand(t *testing.T) {
 				t.Fatalf("the health subcommand arms %v, want %v", got, env.lease)
 			}
 			interval, scheduleEnabled := loadInterval()
-			lease := runLease(interval, scheduleEnabled, loadRunTimeout(), false)
+			lease := runLease(interval, scheduleEnabled, loadRunTimeout())
 			synctest.Test(t, func(t *testing.T) {
 				st := health.NewStatus()
 				h := newHealthz(st, lease)
@@ -493,7 +491,7 @@ func TestDaemonServesReadyzOnceBooted(t *testing.T) {
 // shutdown starts, while a run still drains and the listener, which runDaemon
 // serves on its own context past the drain, still answers.
 func TestDaemonRunClearsReadyzAtShutdownStart(t *testing.T) {
-	t.Setenv("RENOVATE_BASE_DIR", t.TempDir())
+	useRoots(t)
 	sock := testSocketPath(t)
 	ln, err := ownersock.Listen(ownersock.Config{Path: sock})
 	if err != nil {
@@ -511,7 +509,7 @@ func TestDaemonRunClearsReadyzAtShutdownStart(t *testing.T) {
 	t.Cleanup(stop)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, lastRun{}) }()
 	t.Cleanup(func() {
 		cancel()
 		release()

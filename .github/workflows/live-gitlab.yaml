@@ -1,0 +1,43 @@
+# A dry-run pass of the image against the public GitLab sandbox, the one live
+# check of token mode on a platform other than GitHub. It runs on each push to
+# dev and on demand, never on pull requests, so no fork sees the token. With
+# no DRS_LIVE_GITLAB_TOKEN secret, a read-only token for the sandbox, it says
+# so and passes.
+name: Live GitLab
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    name: Dry-run pass on the GitLab sandbox
+    if: github.ref == 'refs/heads/dev'
+    # A newer run on dev, pushed or dispatched, replaces a pass still running.
+    concurrency:
+      group: live-gitlab
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PRESENT: ${{ secrets.DRS_LIVE_GITLAB_TOKEN != '' }}
+    steps:
+      - name: Skip without the sandbox token
+        if: env.PRESENT != 'true'
+        run: echo "No DRS_LIVE_GITLAB_TOKEN secret, so the pass is skipped."
+      - if: env.PRESENT == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        if: env.PRESENT == 'true'
+        run: docker build -t drs-live-gitlab .
+      - name: Run one pass against the sandbox
+        if: env.PRESENT == 'true'
+        env:
+          RENOVATE_TOKEN: ${{ secrets.DRS_LIVE_GITLAB_TOKEN }}
+        run: exec bash tests/live-gitlab.sh drs-live-gitlab
