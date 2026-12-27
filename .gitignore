@@ -13,6 +13,7 @@
 *.test
 *.out
 *.prof
+*.trace
 
 # Go workspace
 go.work
