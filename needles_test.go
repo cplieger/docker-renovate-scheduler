@@ -123,7 +123,7 @@ func TestWorkerOutput_MasksWhatTheRunGets(t *testing.T) {
 		{"the fork token by name", "RENOVATE_FORK_TOKEN=opaque-fork-token", "opaque-fork-token"},
 		{"a token by format under another name", "INSTALLATION=" + testInstallationToken, testInstallationToken},
 		{"a fine-grained token in a list", "RENOVATE_X_LIST=a," + testFineGrained + ",b", testFineGrained},
-		{"a token a JSON string escapes", `RENOVATE_X={"a":"\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`, testPAT}, // gitleaks:allow (made-up token)
+		{"a token a JSON string escapes", `RENOVATE_X={"a":"\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`, testPAT},                           // gitleaks:allow (made-up token)
 		{"an escaped token beside a number past float64", `RENOVATE_X={"n":1e400,"a":"\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`, testPAT}, // gitleaks:allow (made-up token)
 		{"a Redis URL", "RENOVATE_REDIS_URL=redis://u:redis-pass-x@r.invalid", "redis://u:redis-pass-x@r.invalid"},
 		{"a token by format inside a Redis URL", "RENOVATE_REDIS_URL=redis://u:" + testPAT + "@r.invalid", testPAT},
