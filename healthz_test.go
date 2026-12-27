@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/measure/v3"
 	"github.com/cplieger/go/ownersock"
@@ -272,7 +273,7 @@ func TestHealthzAgreesWithTheHealthSubcommand(t *testing.T) {
 				t.Fatalf("the health subcommand arms %v, want %v", got, env.lease)
 			}
 			interval, scheduleEnabled := loadInterval()
-			lease := runLease(interval, scheduleEnabled, loadRunTimeout())
+			lease := runLease(interval, scheduleEnabled, loadTimeout(envx.K(envRunTimeout), defaultRunTimeout))
 			synctest.Test(t, func(t *testing.T) {
 				st := health.NewStatus()
 				h := newHealthz(st, lease)
@@ -509,7 +510,7 @@ func TestDaemonRunClearsReadyzAtShutdownStart(t *testing.T) {
 	t.Cleanup(stop)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, lastRun{}) }()
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
 	t.Cleanup(func() {
 		cancel()
 		release()

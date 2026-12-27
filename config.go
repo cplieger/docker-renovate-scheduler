@@ -22,8 +22,13 @@ import (
 const (
 	defaultInterval   = 6 * time.Hour
 	defaultRunTimeout = time.Hour
-	fsCallBudget      = 10 * time.Second
-	stampName         = "last-run"
+	// defaultRepoTimeout caps each Renovate of a pass, so one repository cannot
+	// hold the rest of the pass until RUN_TIMEOUT.
+	defaultRepoTimeout = 15 * time.Minute
+	// maxAppRun keeps a run well inside the hour an installation token lasts.
+	maxAppRun    = installationTokenLife - 10*time.Minute
+	fsCallBudget = 10 * time.Second
+	stampName    = "last-run"
 	// completedStampName seeds the full scope's last-success series after a
 	// restart.
 	completedStampName = "last-complete"
@@ -33,6 +38,7 @@ const (
 	envMetricsListenAddr = "METRICS_LISTEN_ADDR"
 	envRunInterval       = "RUN_INTERVAL"
 	envRunKeepEnv        = "RUN_KEEP_ENV"
+	envRunRepoTimeout    = "RUN_REPO_TIMEOUT"
 	envRunTimeout        = "RUN_TIMEOUT"
 )
 
@@ -121,20 +127,32 @@ func loadInterval() (interval time.Duration, scheduleEnabled bool) {
 	return s.Interval, s.Mode == scheduler.ModeBuiltin
 }
 
-func loadRunTimeout() time.Duration {
-	d, ok, err := envx.DurationStrict(envx.K(envRunTimeout))
+// loadTimeout is the positive duration key sets, def without one.
+func loadTimeout(key envx.Key, def time.Duration) time.Duration {
+	name := key.String()
+	d, ok, err := envx.DurationStrict(key)
 	switch {
 	case err != nil:
 		// The warning names the setting and the default it applied, never the
-		// value: a miswired RUN_TIMEOUT can hold a credential.
-		slog.Warn("cannot parse RUN_TIMEOUT, using default", "default", defaultRunTimeout)
-		return defaultRunTimeout
+		// value: a miswired setting can hold a credential.
+		slog.Warn("cannot parse "+name+", using default", "default", def)
+		return def
 	case !ok:
-		return defaultRunTimeout
+		return def
 	case d <= 0:
-		slog.Warn("RUN_TIMEOUT must be positive, using default",
-			"value", d.String(), "default", defaultRunTimeout)
-		return defaultRunTimeout
+		slog.Warn(name+" must be positive, using default", "value", d.String(), "default", def)
+		return def
+	}
+	return d
+}
+
+// loadRepoTimeout is RUN_REPO_TIMEOUT. In App mode a run must end while its
+// token is good, so a longer limit is cut to maxAppRun.
+func loadRepoTimeout(app bool) time.Duration {
+	d := loadTimeout(envx.K(envRunRepoTimeout), defaultRepoTimeout)
+	if app && d > maxAppRun {
+		slog.Warn("RUN_REPO_TIMEOUT is longer than a run's token lasts, using the longest", "value", d.String(), "longest", maxAppRun)
+		return maxAppRun
 	}
 	return d
 }

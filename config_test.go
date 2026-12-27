@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/slogx/capture"
 )
@@ -92,35 +94,64 @@ func TestLoadInterval_MalformedValueNeverReachesTheLog(t *testing.T) {
 func TestLoadRunTimeout(t *testing.T) {
 	t.Run("default when unset", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "")
-		if got := loadRunTimeout(); got != defaultRunTimeout {
-			t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
+		if got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout); got != defaultRunTimeout {
+			t.Errorf("loadTimeout() = %v, want %v", got, defaultRunTimeout)
 		}
 	})
 	t.Run("parsed value", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "30m")
-		if got := loadRunTimeout(); got != 30*time.Minute {
-			t.Errorf("loadRunTimeout() = %v, want 30m", got)
+		if got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout); got != 30*time.Minute {
+			t.Errorf("loadTimeout() = %v, want 30m", got)
 		}
 	})
 	t.Run("default on garbage", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "not-a-duration")
-		if got := loadRunTimeout(); got != defaultRunTimeout {
-			t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
+		if got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout); got != defaultRunTimeout {
+			t.Errorf("loadTimeout() = %v, want %v", got, defaultRunTimeout)
 		}
 	})
 	t.Run("default on non-positive", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "-5m")
-		if got := loadRunTimeout(); got != defaultRunTimeout {
-			t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
+		if got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout); got != defaultRunTimeout {
+			t.Errorf("loadTimeout() = %v, want %v", got, defaultRunTimeout)
 		}
 	})
+}
+
+// TestLoadRepoTimeout: RUN_REPO_TIMEOUT is taken as it is with a token of the
+// operator's own, and in App mode never past what a run's token allows.
+func TestLoadRepoTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		value     string
+		app       bool
+		want      time.Duration
+		cutsShort bool
+	}{
+		{value: "", app: true, want: 15 * time.Minute},
+		{value: "40m", app: true, want: 40 * time.Minute},
+		{value: "3h", app: true, want: 50 * time.Minute, cutsShort: true},
+		{value: "3h", want: 3 * time.Hour},
+		{value: "-1m", want: 15 * time.Minute},
+	} {
+		t.Run(tc.value+" app "+strconv.FormatBool(tc.app), func(t *testing.T) {
+			t.Setenv("RUN_REPO_TIMEOUT", tc.value)
+			rec := capture.Default(t)
+			if got := loadRepoTimeout(tc.app); got != tc.want {
+				t.Errorf("loadRepoTimeout(%t) with %q = %v, want %v", tc.app, tc.value, got, tc.want)
+			}
+			const cut = "RUN_REPO_TIMEOUT is longer than a run's token lasts, using the longest"
+			if n := rec.CountLevel(slog.LevelWarn, cut); (n == 1) != tc.cutsShort {
+				t.Errorf("%q lines = %d, want one: %t", cut, n, tc.cutsShort)
+			}
+		})
+	}
 }
 
 func TestLoadRunTimeout_MalformedValueNeverReachesTheLog(t *testing.T) {
 	read := logLines(t)
 	t.Setenv("RUN_TIMEOUT", logCanary)
-	if got := loadRunTimeout(); got != defaultRunTimeout {
-		t.Errorf("loadRunTimeout() = %v, want %v", got, defaultRunTimeout)
+	if got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout); got != defaultRunTimeout {
+		t.Errorf("loadTimeout() = %v, want %v", got, defaultRunTimeout)
 	}
 	assertCanaryRedacted(t, read(), "RUN_TIMEOUT")
 }
@@ -422,7 +453,7 @@ func TestProbeDirWrite(t *testing.T) {
 }
 
 // TestLoadRunTimeout_ZeroIsNonPositiveAndUsesDefault pins the non-positive
-// boundary of loadRunTimeout. A zero RUN_TIMEOUT parses cleanly (err ==
+// boundary of loadTimeout. A zero RUN_TIMEOUT parses cleanly (err ==
 // nil) but is non-positive, so it must fall back to the default rather than
 // arm a zero timeout that would cancel every run immediately; the boundary
 // must treat zero like a negative, never let it through unchanged.
@@ -430,19 +461,19 @@ func TestLoadRunTimeout_ZeroIsNonPositiveAndUsesDefault(t *testing.T) {
 	t.Run("bare zero", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "0")
 
-		got := loadRunTimeout()
+		got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout)
 
 		if got != defaultRunTimeout {
-			t.Errorf("loadRunTimeout() with RUN_TIMEOUT=0 = %v, want %v (zero is non-positive and must use the default)", got, defaultRunTimeout)
+			t.Errorf("loadTimeout() with RUN_TIMEOUT=0 = %v, want %v (zero is non-positive and must use the default)", got, defaultRunTimeout)
 		}
 	})
 	t.Run("zero seconds", func(t *testing.T) {
 		t.Setenv("RUN_TIMEOUT", "0s")
 
-		got := loadRunTimeout()
+		got := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout)
 
 		if got != defaultRunTimeout {
-			t.Errorf("loadRunTimeout() with RUN_TIMEOUT=0s = %v, want %v (zero is non-positive and must use the default)", got, defaultRunTimeout)
+			t.Errorf("loadTimeout() with RUN_TIMEOUT=0s = %v, want %v (zero is non-positive and must use the default)", got, defaultRunTimeout)
 		}
 	})
 }

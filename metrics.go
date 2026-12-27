@@ -61,8 +61,8 @@ type runBoot struct {
 	start time.Time
 	// last is the completed-run record; known is false when there is none.
 	last scheduler.RunRecord
-	// gap is how long after a complete full run the next one is due, the
-	// health lease (runLease); 0 in external mode.
+	// gap is how long after a complete full run the next one is due (runGap);
+	// 0 in external mode.
 	gap   time.Duration
 	known bool
 }

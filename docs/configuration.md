@@ -7,7 +7,8 @@ This page covers the scheduler's settings in full and GitHub App authentication.
 The scheduler reads these environment variables at start and never hands them to Renovate. The three `GITHUB_APP_*` settings are in [GitHub App authentication](#github-app-authentication).
 
 - `RUN_INTERVAL`, default `6h`, is the time between runs as a Go duration, such as `6h`, `1h` or `30m`. `off`, `disabled` and `0` turn the built-in schedule off, and runs then start only when your own scheduler asks. An unset, negative or unreadable value means `6h`, and a value under `1s` means `1s`.
-- `RUN_TIMEOUT`, default `1h`, is the longest one run over all its repositories may take, as a Go duration. Each repository may take 15 minutes of it. What is left when the time is up does not run, and the run counts as failed. The next run begins at the first repository again, so with a time that is always too short the last ones never get their turn. A zero or negative value means `1h`. A first run over many repositories takes longer than the later ones, so raise it when the log says `renovate pass ran out of time`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
+- `RUN_TIMEOUT`, default `1h`, is the longest one run over all its repositories may take, as a Go duration. What is left when the time is up does not run, and the run counts as failed. The next full run begins with what was left, so every repository gets its turn. A zero or negative value means `1h`. A first run over many repositories takes longer than the later ones, so raise it when the log says `renovate pass ran out of time`. Renovate's own `RENOVATE_EXECUTION_TIMEOUT` is a separate limit for each command Renovate starts.
+- `RUN_REPO_TIMEOUT`, default `15m`, is the longest Renovate may take for one repository, as a Go duration. Raise it when a large repository is stopped each time with `renovate run timed out`. With a GitHub App the most is `50m`, because the repository's token lasts an hour. A zero or negative value means `15m`.
 - `LOG_LEVEL`, default `info`, is read by the scheduler. Renovate reads it too, in GitHub App mode only when `RUN_KEEP_ENV` lists it. Both honor `debug`, `info`, `warn` and `error`. Renovate also accepts `trace` and `fatal`, and the scheduler then logs that it does not recognize the value and uses `info` for its own lines. Any other value, including `warning` and forms such as `warn+1`, stops Renovate from starting. With the built-in schedule the container then never turns healthy. The log alert rules in `alerts/logql.yaml` read an `info` record, so they stop at `warn` or `error`.
 - `METRICS_LISTEN_ADDR`, unset by default, is the address of an optional Prometheus metrics page, as [The metrics page](#the-metrics-page) explains.
 - `ALLOWED_HOSTS`, unset by default, is the comma-separated `Host` names or IP addresses that page answers, as [The metrics page](#the-metrics-page) explains.
@@ -97,7 +98,7 @@ For another platform, or to use the token of a bot account, set `RENOVATE_TOKEN`
 
 Every run then holds the same token, so code of one repository can use it on every repository that token opens. Give the bot account access to the repositories Renovate looks after and to nothing else.
 
-In this mode the scheduler knows a repository by its name. A renamed one starts with an empty folder, and the old folder stays. So do the old folders when you change from a token to an App. `/data/drs/uids.json` names the number of each repository, and you can delete `/data/state/<number>` while the container is stopped.
+In this mode the scheduler knows a repository by its name. A renamed one starts with an empty folder, and the old folder stays. A new repository that takes the name of a deleted one gets that one's folder, so delete the folder first. So do the old folders when you change from a token to an App. `/data/drs/uids.json` names the number of each repository, and you can delete `/data/state/<number>` while the container is stopped.
 
 ## GitHub App authentication
 
@@ -150,7 +151,7 @@ The App needs no webhook. Renovate's [GitHub App guide](https://docs.renovatebot
 
 Some things still need a personal token. GitHub's container and package registries accept only a [personal access token (classic)](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic), so a `ghcr.io` host rule for private images keeps one with `read:packages`. Registry pulls do not count against the GraphQL limit.
 
-A repository's run gets at most 15 minutes, well inside the hour its token lasts.
+A repository's run gets at most `RUN_REPO_TIMEOUT`, which always ends inside the hour its token lasts.
 
 ### Shared presets
 

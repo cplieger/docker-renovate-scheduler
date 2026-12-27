@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/health/v2"
 )
 
@@ -17,7 +18,7 @@ func healthMarkerPath() string { return filepath.Join(runtimeRoot, healthMarkerN
 // for the settings the environment holds.
 func probeLease() time.Duration {
 	interval, scheduleEnabled := loadInterval()
-	return runLease(interval, scheduleEnabled, loadRunTimeout())
+	return runLease(interval, scheduleEnabled, loadTimeout(envx.K(envRunTimeout), defaultRunTimeout))
 }
 
 // runLease is how old a healthy verdict may grow before the schedule counts as
@@ -28,6 +29,17 @@ func runLease(interval time.Duration, scheduleEnabled bool, runTimeout time.Dura
 		return 0
 	}
 	return health.Lease{Interval: interval, Cycles: 2, Timeout: runTimeout, Attempts: 1}.Duration()
+}
+
+// runGap is how long after a complete full run the next one is due: two runs
+// of the schedule, each an interval after the run before it ended and
+// RUN_TIMEOUT long at most, so one failed run between two good ones is no
+// stall. External mode has none (0).
+func runGap(interval time.Duration, scheduleEnabled bool, runTimeout time.Duration) time.Duration {
+	if !scheduleEnabled {
+		return 0
+	}
+	return health.Lease{Interval: interval + runTimeout, Cycles: 2, Attempts: 1}.Duration()
 }
 
 // Reasons /healthz lists. Fixed sentences, because the route answers with no login.

@@ -112,6 +112,23 @@ func runWorker(args []string) int {
 	return 0
 }
 
+// sweepOwn is the sweep subcommand, which drs runs as a worker UID when that
+// UID's worker ended without done: SIGKILL to every process of the UID. It
+// takes no argument and refuses UID 0.
+func sweepOwn(args []string) int {
+	if len(args) != 0 || os.Getuid() == 0 || os.Geteuid() == 0 {
+		slog.Error("sweep takes no argument and runs only as a repository UID")
+		return workerRefused
+	}
+	watchStopLine()
+	// ESRCH says there was none.
+	if err := signalWorkerProcesses(syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		slog.Error("sweep cannot end this repository UID's processes", "error", err)
+		return 1
+	}
+	return 0
+}
+
 // superviseRun prepares top, uid's folder, and runs spec's Renovate in it,
 // its output forwarded, until it exits, ending the run when stopped closes.
 // It reports whether it got Renovate's wait status and wrote the exit frame,
@@ -321,9 +338,15 @@ func prepareRunFolder(top string, uid int) error {
 }
 
 // ownLevel makes name in r a folder of uid's at 0700: a missing one is made,
-// an existing one must be a folder uid owns.
+// a link or file an earlier run put there is replaced, and an existing folder
+// must be uid's.
 func ownLevel(r *os.Root, name string, uid int) error {
 	fi, err := r.Lstat(name)
+	if err == nil && !fi.IsDir() {
+		if err = r.Remove(name); err == nil {
+			err = fs.ErrNotExist
+		}
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return failed("make "+name, r.Mkdir(name, 0o700))

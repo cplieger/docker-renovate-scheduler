@@ -17,6 +17,7 @@ import (
 
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/forgeapi/v3/creds"
+	"github.com/cplieger/go/envx/v3"
 	"github.com/cplieger/go/filesafe"
 	"github.com/cplieger/go/health/v2"
 	"github.com/cplieger/go/ownersock"
@@ -78,6 +79,11 @@ type daemon struct {
 	// ready is /readyz's verdict: set once the state directory is verified and
 	// the trigger socket bound, cleared for good when shutdown starts.
 	ready atomic.Bool
+	// unrun are the repositories the last full pass had no time for, which the
+	// next one runs first; only the executor accesses it.
+	unrun []string
+	// repoTimeout is RUN_REPO_TIMEOUT, the most one Renovate of a pass may take.
+	repoTimeout time.Duration
 	// discovery is the worker of every pass's discovery run.
 	discovery worker
 	halted    bool
@@ -157,7 +163,7 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 	}
 
 	interval, scheduleEnabled := loadInterval()
-	runTimeout := loadRunTimeout()
+	runTimeout, repoTimeout := loadTimeout(envx.K(envRunTimeout), defaultRunTimeout), loadRepoTimeout(app != nil)
 
 	stamp, completed := scheduler.NewStamp(stampPath()), scheduler.NewStamp(completedStampPath())
 	last, boot, err := readStamps(ctx, gate, stamp, completed)
@@ -180,9 +186,9 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 		installationID = app.installationID
 	}
 
-	// One lease for /healthz, the probe and the run deadline's gap.
+	// One lease for /healthz and the probe.
 	lease := runLease(interval, scheduleEnabled, runTimeout)
-	boot.start, boot.gap = time.Now(), lease
+	boot.start, boot.gap = time.Now(), runGap(interval, scheduleEnabled, runTimeout)
 	reg, metrics := newMetricsRegistry(modeName(scheduleEnabled), authName(app), boot)
 	doors.register(reg, keep)
 	d := &daemon{
@@ -202,6 +208,7 @@ func runDaemon(ctx context.Context, socketPath string, command runCommand) error
 		now:            time.Now,
 		stampPath:      stampPath(),
 		timeout:        runTimeout,
+		repoTimeout:    repoTimeout,
 		lease:          lease,
 		installationID: installationID,
 		fatal:          make(chan error, 1),
@@ -233,11 +240,6 @@ func lockState(ctx context.Context, gate *fsGate) (*filesafe.Lease, error) {
 	return lease, nil
 }
 
-// lastRun is the last-run stamp as the boot read it, as scheduler's
-// LastRun(RetryFailed) answers: zero without a good record, else recorded is
-// its own time and from that time dated no later than the read.
-type lastRun struct{ from, recorded time.Time }
-
 // lockHint is the fix the lock refusal names for err.
 func lockHint(err error) string {
 	switch {
@@ -251,14 +253,13 @@ func lockHint(err error) string {
 }
 
 // readStamps reads each stamp once, through gate, so the daemon is never
-// ready on a state volume that stopped answering, and both times of last
-// come from one record. Each record is dated no later than the read, so one
-// from a clock that ran ahead pushes out neither the schedule nor the run
-// deadline.
-func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.Stamp) (lastRun, runBoot, error) {
+// ready on a state volume that stopped answering: when the last good
+// scheduled run ended, zero without one, and the completed record. A record
+// dated after the read, from a clock that ran ahead, says nothing about when
+// its run was, so it counts as none and the run is due.
+func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.Stamp) (last time.Time, boot runBoot, err error) {
 	var rec scheduler.RunRecord
 	var known bool
-	var boot runBoot
 	var read time.Time
 	if err := gate.do(ctx, func(context.Context) error {
 		rec, known = stamp.Last()
@@ -266,24 +267,18 @@ func readStamps(ctx context.Context, gate *fsGate, stamp, completed *scheduler.S
 		read = time.Now()
 		return nil
 	}); err != nil {
-		return lastRun{}, runBoot{}, err
+		return time.Time{}, runBoot{}, err
 	}
-	var last lastRun
-	if known && rec.OK {
-		last = lastRun{from: rec.Time, recorded: rec.Time}
+	if known && rec.OK && !rec.Time.After(read) {
+		last = rec.Time
 	}
-	if last.from.After(read) {
-		last.from = read
-	}
-	if boot.last.Time.After(read) {
-		boot.last.Time = read
-	}
+	boot.known = boot.known && !boot.last.Time.After(read)
 	return last, boot, nil
 }
 
-// run serves until ctx ends, its schedule counting from last.from.
-func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last lastRun) error {
-	due := startupDue(last.from, interval)
+// run serves until ctx ends, its schedule counting from last.
+func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, interval time.Duration, scheduleEnabled bool, last time.Time) error {
+	due := startupDue(last, interval)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, abort := context.WithCancelCause(ctx)
@@ -311,7 +306,7 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 	served := make(chan struct{})
 	go func() { defer close(served); _ = srv.Serve(ctx, ln) }()
 
-	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, last.from, due)
+	tickerDone := startTicker(ctx, d, interval, scheduleEnabled, last, due)
 
 	if scheduleEnabled {
 		slog.Info("container started", "mode", "built-in", "interval", interval,
@@ -319,7 +314,7 @@ func (d *daemon) run(ctx context.Context, ln net.Listener, socketPath string, in
 			"startup_run", due)
 		if !due {
 			slog.Info("startup run skipped: the last scheduled run succeeded within the interval",
-				"last_success", last.recorded, "counted_from", last.from, "interval", interval)
+				"last_success", last, "interval", interval)
 		}
 	} else {
 		slog.Info("container started", "mode", "external",
@@ -737,7 +732,7 @@ func startSettings(ctx context.Context, app *appConfig, doors openDoors) (uidRan
 			"hint", "set RUN_UID_RANGE to UIDs no account of the image uses, such as the default "+defaultUIDRange)
 		return rng, err
 	}
-	return rng, checkKeyReach(ctx, app, newWorker(rng.first), doors)
+	return rng, checkKeyReach(ctx, app, rng, doors)
 }
 
 // checkRenovateEnv refuses Renovate's local platform in drs's environment

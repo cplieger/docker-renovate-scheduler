@@ -628,8 +628,8 @@ func TestEnsureRepoState_NamesNoFileOfTheWorkers(t *testing.T) {
 	}
 }
 
-// TestCleanOwnState_RefusesAnArgument: clean takes no folder, so it empties
-// only the caller's own; as root it refuses to run at all. Both run in a
+// TestCleanOwnState_RefusesAnArgument: clean takes no folder but run, so it
+// empties only the caller's own; as root it refuses to run at all. Both run in a
 // child, since clean watches its own stdin once it runs, and a refusal comes
 // before that watch: under DRS_TEST_HANG a clean that watched would print
 // watchingLine and hold until the watchdog.
@@ -659,6 +659,7 @@ func TestCleanOwnState_RefusesAnArgument(t *testing.T) {
 		}
 	}
 	refused("clean /data/drs as the worker", uid, gid, "clean", "/data/drs")
+	refused("clean run and more as the worker", uid, gid, "clean", "run", "..")
 	if os.Geteuid() == 0 {
 		refused("clean as root", 0, 0, "clean")
 	}

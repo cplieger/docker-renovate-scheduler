@@ -97,6 +97,53 @@ func TestAppPass_ARepositorysTokenFailureIsRecorded(t *testing.T) {
 	}
 }
 
+// TestAppPass_OneRefusedTokenDoesNotEndThePass: a repository GitHub refuses a
+// token for, such as one the App left since the list, fails alone, and two in
+// a row end the pass, since then the App itself is refused.
+func TestAppPass_OneRefusedTokenDoesNotEndThePass(t *testing.T) {
+	const missing, other = `"repository_ids":[42]`, `"repository_ids":[43]`
+	for _, tc := range []struct {
+		name    string
+		refused []string
+		want    string
+	}{
+		{"one", []string{missing}, "o/a=token_failed o/b=complete o/c=complete"},
+		{"two in a row", []string{missing, other}, "o/a=token_failed o/b=token_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRoots(t)
+			rec := capture.Default(t)
+			f := newStopFake(t, func(l *launch) runResult {
+				if l.report == discoveredFile {
+					return runResult{outcome: runComplete, report: []byte(`["o/a","o/b","o/c"]`)}
+				}
+				return runResult{outcome: runComplete}
+			}, nil)
+			f.revoked.repos = map[string]int64{"o/a": 42, "o/b": 43, "o/c": 44}
+			f.d.sourceOpts = append(f.d.sourceOpts, forgeapi.WithRetries(0), forgeapi.WithWireTransport(handlerTransport(func(w http.ResponseWriter, r *http.Request) {
+				body := readBody(r)
+				if slices.ContainsFunc(tc.refused, func(ids string) bool { return bytes.Contains(body, []byte(ids)) }) {
+					writeJSON(w, http.StatusUnprocessableEntity, `{"message":"There is at least one repository that does not exist or is not accessible to the parent installation."}`)
+					return
+				}
+				fakeAnswer(f.revoked, w, r, body)
+			})))
+			j := newJob("interval", nil, nil)
+			f.d.execute(t.Context(), t.Context().Done(), j)
+			<-j.Result()
+			var got []string
+			for _, r := range rec.Records() {
+				if r.Message == repositoryFinishedMsg {
+					got = append(got, requireRecordAttr(t, r, "repository").String()+"="+requireRecordAttr(t, r, keyResult).String())
+				}
+			}
+			if s := strings.Join(got, " "); s != tc.want {
+				t.Errorf("repositories = %s, want %s", s, tc.want)
+			}
+		})
+	}
+}
+
 // TestAppPass_AContainedRunKeepsTheCounts: a pass that halts on a contained
 // repository run still records that repository and its counts.
 func TestAppPass_AContainedRunKeepsTheCounts(t *testing.T) {

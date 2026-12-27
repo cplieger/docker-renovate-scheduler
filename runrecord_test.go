@@ -485,7 +485,7 @@ func runContainedDaemon(t *testing.T, sock string) error {
 		return runResult{err: errNotProvenGone, outcome: runContained}
 	}
 	done := make(chan error, 1)
-	go func() { done <- d.run(t.Context(), ln, sock, time.Hour, false, lastRun{}) }()
+	go func() { done <- d.run(t.Context(), ln, sock, time.Hour, false, time.Time{}) }()
 	if code := runClient(sock, nil); code != 1 {
 		t.Errorf("runClient() = %d, want 1", code)
 	}
@@ -512,7 +512,7 @@ func TestDaemonNeverLogsDaemonStoppedOnACleanShutdown(t *testing.T) {
 	d, _ := newBareDaemon(t, recordingRunner("true", nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.run(ctx, ln, sock, time.Hour, false, lastRun{}); err != nil {
+	if err := d.run(ctx, ln, sock, time.Hour, false, time.Time{}); err != nil {
 		t.Fatalf("run() after a requested shutdown = %v, want nil", err)
 	}
 	if n := rec.CountExact(daemonStoppedMsg); n != 0 {

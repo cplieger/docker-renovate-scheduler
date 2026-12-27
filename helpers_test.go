@@ -187,20 +187,21 @@ func newBareDaemon(t *testing.T, runner runCommand) (*daemon, string) {
 		t.Fatal(err)
 	}
 	d := &daemon{
-		queue:     trigger.NewQueue[runPayload](queueCapacity),
-		status:    st,
-		gate:      newFSGate(),
-		uids:      uids,
-		stamp:     scheduler.NewStamp(stampFile),
-		completed: scheduler.NewStamp(completedStampPath()),
-		metrics:   testMetrics(),
-		command:   runner,
-		runOnce:   runRenovateOnce,
-		discovery: testOwnWorker(),
-		now:       time.Now,
-		stampPath: stampFile,
-		timeout:   time.Minute,
-		fatal:     make(chan error, 1),
+		queue:       trigger.NewQueue[runPayload](queueCapacity),
+		status:      st,
+		gate:        newFSGate(),
+		uids:        uids,
+		stamp:       scheduler.NewStamp(stampFile),
+		completed:   scheduler.NewStamp(completedStampPath()),
+		metrics:     testMetrics(),
+		command:     runner,
+		runOnce:     runRenovateOnce,
+		discovery:   testOwnWorker(),
+		now:         time.Now,
+		stampPath:   stampFile,
+		timeout:     time.Minute,
+		repoTimeout: defaultRepoTimeout,
+		fatal:       make(chan error, 1),
 	}
 	return d, markerPath
 }
@@ -364,6 +365,16 @@ func shellAssertRunner(script string) runCommand { return shell(script) }
 func gatedRunner(t *testing.T) (runner runCommand, awaitEntered, release func()) {
 	t.Helper()
 	return gated(t, "")
+}
+
+// unprovable leaves a process of every run's UID alive for drs, however it
+// looks, within a short workerGrace.
+func unprovable(t *testing.T) {
+	t.Helper()
+	oldGrace, old := workerGrace, lingeringProcess
+	t.Cleanup(func() { workerGrace, lingeringProcess = oldGrace, old })
+	workerGrace = time.Second
+	lingeringProcess = func(uint32) (int, error) { return 4242, nil }
 }
 
 // workerKiller is gatedRunner's run, which once released kills its worker,

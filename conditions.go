@@ -78,9 +78,9 @@ func (o openDoors) register(reg *measure.Registry, keep []string) {
 	}
 }
 
-// checkDataDir warns when a run, or a group on the host, could write into the
-// folder above stateRoot: it could then put a folder of its own in the place
-// of drs's.
+// checkDataDir warns when the folder above stateRoot belongs to another user,
+// or a group, everybody or a run could write into it: each could then put a
+// folder of its own in the place of drs's.
 func checkDataDir(ctx context.Context, gate *fsGate, w worker, doors openDoors) {
 	dir := filepath.Dir(stateRoot)
 	open := false
@@ -89,7 +89,7 @@ func checkDataDir(ctx context.Context, gate *fsGate, w worker, doors openDoors) 
 		if err != nil {
 			return err
 		}
-		if fi.Mode().Perm()&0o022 != 0 {
+		if owner, ownerErr := folderOwner(fi); ownerErr != nil || int(owner) != os.Geteuid() || fi.Mode().Perm()&0o022 != 0 {
 			open = true
 			return nil
 		}
@@ -101,7 +101,7 @@ func checkDataDir(ctx context.Context, gate *fsGate, w worker, doors openDoors) 
 		slog.Warn("data directory not checked", "path", dir, "error", err)
 	case open:
 		slog.Warn("data directory writable by others", "path", dir,
-			"hint", "whoever can write there can replace drs's own folder; make "+dir+" writable by root alone (chmod 0711)")
+			"hint", "whoever can write there can replace drs's own folder; give "+dir+" to root alone (chown root:root, chmod 0711)")
 		doors.add(health.DataReachWide().Name, idDataDir)
 	}
 }

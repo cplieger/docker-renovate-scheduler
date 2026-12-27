@@ -203,27 +203,19 @@ func alive(pid int) bool {
 	return len(f) > 0 && f[0] != "Z" && f[0] != "X"
 }
 
-// TestRunRenovateOnce_ContainsWhatItCannotProveGone: a run whose worker is
-// killed, or after whose teardown a process of its UID is still alive, is
-// contained with errNotProvenGone, and writes no "renovate run complete"
-// record, which the image smoke test reads as success. Serial: swaps
-// slog.Default and lingeringProcess.
+// TestRunRenovateOnce_ContainsWhatItCannotProveGone: a run after whose end a
+// process of its UID is still alive, whether its worker reported done or was
+// killed, is contained with errNotProvenGone, and writes no "renovate run
+// complete" record, which the image smoke test reads as success. Serial:
+// swaps slog.Default, workerGrace and lingeringProcess.
 func TestRunRenovateOnce_ContainsWhatItCannotProveGone(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		script    string
-		lingering int
-	}{
-		{"a run that kills its worker", `kill -9 "$PPID"`, 0},
-		{"a process of the UID left alive", `exit 0`, 4242},
+	for _, tc := range []struct{ name, script string }{
+		{"after done", `exit 0`},
+		{"after its worker is killed", `kill -9 "$PPID"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			unprovable(t)
 			rec := capture.Default(t)
-			old := lingeringProcess
-			t.Cleanup(func() { lingeringProcess = old })
-			if tc.lingering != 0 {
-				lingeringProcess = func(uint32) (int, error) { return tc.lingering, nil }
-			}
 			got := runRenovateOnce(t.Context(), time.Minute, "test", testLaunch(t, launch{}), shell(tc.script))
 			if got.outcome != runContained || !errors.Is(got.err, errNotProvenGone) {
 				t.Errorf("runRenovateOnce() = %+v, want runContained with errNotProvenGone", got)
@@ -235,22 +227,38 @@ func TestRunRenovateOnce_ContainsWhatItCannotProveGone(t *testing.T) {
 	}
 }
 
-// TestRunRenovateOnce_ContainsAWorkerThatStalls: a worker that has not
-// reported done workerGrace after Renovate's exit is contained, however its
-// run ended. Serial: shortens workerGrace and swaps workerEnv.
-func TestRunRenovateOnce_ContainsAWorkerThatStalls(t *testing.T) {
-	oldGrace, oldEnv := workerGrace, workerEnv
-	t.Cleanup(func() { workerGrace, workerEnv = oldGrace, oldEnv })
-	l := testLaunch(t, launch{})
-	workerGrace = 300 * time.Millisecond
-	workerEnv = append(slices.Clip(workerEnv), "DRS_TEST_STALL=3s")
-	start := time.Now()
-	got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell("exit 0"))
-	if got.outcome != runContained || !errors.Is(got.err, errNotProvenGone) || !strings.Contains(got.err.Error(), "did not end within") {
-		t.Errorf("runRenovateOnce() = %+v, want runContained for a worker that never reported done", got)
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("the run took %v: drs waited past workerGrace for the worker", took)
+// TestRunRenovateOnce_FailsAloneWhenItsWorkerIsLost: a run that kills its
+// worker, or whose worker has not reported done workerGrace after Renovate's
+// exit, is a failed run and no more once drs has ended what was left, so one
+// repository cannot stop drs. Serial: shortens workerGrace and swaps
+// workerEnv.
+func TestRunRenovateOnce_FailsAloneWhenItsWorkerIsLost(t *testing.T) {
+	for _, tc := range []struct{ name, script, stall, want string }{
+		{"killed", `kill -9 "$PPID"`, "", "the worker ended without done"},
+		{"stalled", `exit 0`, "3s", "did not end within"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldGrace, oldEnv := workerGrace, workerEnv
+			t.Cleanup(func() { workerGrace, workerEnv = oldGrace, oldEnv })
+			l := testLaunch(t, launch{})
+			if tc.stall != "" {
+				workerGrace = 300 * time.Millisecond
+				workerEnv = append(slices.Clip(workerEnv), "DRS_TEST_STALL="+tc.stall)
+				// Under the test's own signals nothing ends the stalled worker, as the
+				// real sweep would (TestRunRenovateOnce_EndsEveryProcessOfTheUID).
+				old := lingeringProcess
+				t.Cleanup(func() { lingeringProcess = old })
+				lingeringProcess = func(uint32) (int, error) { return 0, nil }
+			}
+			start := time.Now()
+			got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell(tc.script))
+			if got.outcome != runFailed || got.exitCode != noExitCode || got.err == nil || !strings.Contains(got.err.Error(), tc.want) {
+				t.Errorf("runRenovateOnce() = %+v, want a failed run whose error says %q", got, tc.want)
+			}
+			if took := time.Since(start); took > 2500*time.Millisecond {
+				t.Errorf("the run took %v: drs waited past workerGrace for the worker", took)
+			}
+		})
 	}
 }
 

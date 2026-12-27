@@ -13,7 +13,7 @@ The scheduler therefore starts one Renovate per repository. With a GitHub App, t
 - **A user of its own.** Each repository gets a user number from `RUN_UID_RANGE`, for good. Its Renovate and everything Renovate starts run as that user, with no group but its own and no capability.
 - **A folder of its own.** Clones, caches and the home folder of a repository lie in `/data/state/<number>`, which only that user can open.
 - **A token of its own.** In GitHub App mode each run gets a token for one repository. The scheduler withdraws it when the run ends. If that fails, the token ends by itself within the hour and the log says so.
-- **An end of its own.** When a run ends, the scheduler ends every process its user still has, also one that hid from its parent. If it cannot prove that they are gone, it stops the container instead of starting the next run.
+- **An end of its own.** When a run ends, the scheduler ends every process its user still has, also one that hid from its parent, and empties the run's scratch folder. If it cannot prove that the processes are gone, it stops the container instead of starting the next run.
 - **Settings of its own.** In GitHub App mode a run gets only the variables you list in `RUN_KEEP_ENV`. The scheduler's own settings never reach a run in either mode.
 
 What the scheduler reads back, such as its records in `/data/drs` and the socket in `/run/drs`, lies where no run can write.
@@ -23,7 +23,7 @@ What the scheduler reads back, such as its records in `/data/drs` and the socket
 - **With `RENOVATE_TOKEN` instead of a GitHub App**, every run holds the same token, so code of one repository can use it on every repository that token opens. The folders and users are still apart. Use a GitHub App on github.com, or a token that opens no more than it must.
 - **What you hand to every run.** Every run can read `config.js` and each variable in `RUN_KEEP_ENV`. Keep `config.js` free of secrets and of the names of private repositories, and list a secret only when every repository may know it. The scheduler warns at start about a listed variable that holds a GitHub token.
 - **The network.** A run can reach whatever the container can reach. Give the container a Docker network of its own that leads to the internet and to nothing at home.
-- **The end of a pass.** Code in a run can stop the helper that watches it. The scheduler then cannot know what is left, so it stops the container, and the restart ends everything. That repository runs last from then on, so the others still get their turn.
+- **A repository's own past.** The home folder and the caches of a repository stay for its next runs. If somebody pushed a hostile commit there, delete `/data/state/<number>` after you removed the commit. `/data/drs/uids.json` names the number.
 - **The processor, memory and disk.** One run can use them up for the others. Set `mem_limit`, and keep `/data` on a disk with room to spare.
 - **The kernel.** All runs share the host's kernel, as every container does.
 
@@ -37,7 +37,7 @@ The key opens every repository the App is installed on, and it does not expire. 
 sudo install -D -m 0400 -o 0 -g 0 downloaded-key.pem /etc/docker-renovate-scheduler/app.pem
 ```
 
-At start the scheduler tries to open the key file as the user of a run. If that works, it stops with `github app key refused` and names the file and the fix. A key that only root, or root and a group, can read is fine. Set `ALLOW_READABLE_APP_KEY=true` to start all the same. The scheduler then warns at each start and shows it on the metrics page.
+At start the scheduler tries to open the key file as the user of a run. If that works, it stops with `github app key refused` and names the file and the fix. A key that only root, or root and a group of yours, can read is fine. Docker Swarm and Kubernetes mount a secret readable for everybody unless you give it `mode: 0400`. Set `ALLOW_READABLE_APP_KEY=true` to start all the same. The scheduler then warns at each start and shows it on the metrics page.
 
 If you think the key leaked, delete it on the App's settings page and create a new one.
 

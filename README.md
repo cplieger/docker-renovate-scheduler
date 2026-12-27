@@ -105,7 +105,8 @@ The scheduler reads these settings once at start, so recreate the container afte
 | Variable | Description | Default |
 | --- | --- | --- |
 | `RUN_INTERVAL` | Time between runs, such as `1h` or `30m`. `off` waits for your own scheduler, such as a cron job, to start each run | `6h` |
-| `RUN_TIMEOUT` | Longest time one run over all repositories may take. Each repository may take 15 minutes of it | `1h` |
+| `RUN_TIMEOUT` | Longest time one run over all repositories may take. What is left comes first in the next run | `1h` |
+| `RUN_REPO_TIMEOUT` | Longest time one repository may take | `15m` |
 | `RUN_KEEP_ENV` | With a GitHub App, the comma-separated names of the variables every run gets. Each repository's code can read them | _(unset)_ |
 | `LOG_LEVEL` | `debug`, `info`, `warn` or `error` for the scheduler, and for Renovate when it gets the variable. Log alert rules need `info` or `debug` | `info` |
 | `METRICS_LISTEN_ADDR` | Address for a Prometheus metrics page, `/healthz` and `/readyz`, such as `:9470`. Empty opens no port. An unusable address stops the container at start | _(unset)_ |
@@ -145,7 +146,7 @@ The healthcheck reads a health file the scheduler refreshes after each run. Unhe
 
 - The container restarts with `github app key refused`. Others can read the key file, so repeat step 2 of the quick start.
 - The container restarts with `state directory preflight failed`. The `data` folder does not belong to root, so repeat step 3.
-- The log says `renovate pass ran out of time`. Raise `RUN_TIMEOUT`. A first run over many repositories takes longest.
+- The log says `renovate pass ran out of time`. The next run begins with the repositories that were left. Raise `RUN_TIMEOUT` when it happens again and again.
 - A run fails with `exit status 134` and a `likely_cause` field. Node most likely ran out of heap memory. Set `mem_limit` to 3g or more and keep `RENOVATE_X_SQLITE_PACKAGE_CACHE=true`, as [Memory and the package cache](docs/configuration.md#memory-and-the-package-cache) explains.
 - A `docker exec` run fails with `cannot reach the scheduler daemon`. It ran as another user than root, so set Ofelia's `user` label to `root`.
 - Renovate's PRs have a red `renovate/artifacts` check and a stale lockfile. The repository needs a tool the image does not hold, so see [The tools in the image](docs/configuration.md#the-tools-in-the-image).

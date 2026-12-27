@@ -24,7 +24,7 @@ const (
 // code; TestDrsSettings_NameEveryRead holds the list to the reads.
 var drsSettings = [...]string{
 	envAllowReadableKey, envAppID, envAppInstallationID, envAppKeyFile, envAppKeyInline,
-	envAllowedHosts, envMetricsListenAddr, envRunInterval, envRunKeepEnv, envRunTimeout, envRunUIDRange,
+	envAllowedHosts, envMetricsListenAddr, envRunInterval, envRunKeepEnv, envRunRepoTimeout, envRunTimeout, envRunUIDRange,
 }
 
 // imageRuntime is the image's own runtime environment, the ENV of the
@@ -49,18 +49,14 @@ const (
 
 // classify is what name=value holds that drs recognises, "" for nothing,
 // with the credentials it found: the whole value of a GitHub token setting
-// or of a Redis URL, and in any value each GitHub token by GitHub's formats,
-// in the text and in each string of a plain-JSON value. It names what a
-// listed variable passes and what the needles mask; it never decides what a
-// run gets.
+// or of a Redis URL, and in any value each GitHub token by GitHub's formats.
+// It names what a listed variable passes and what the needles mask; it never
+// decides what a run gets.
 func classify(name, value string) (holds string, found []string) {
 	if value == "" {
 		return "", nil
 	}
 	found = githubToken.FindAllString(value, -1)
-	if doc, ok := plainJSON(value); ok {
-		found = append(found, jsonTokens(doc)...)
-	}
 	switch {
 	case slices.Contains(githubTokenSettings[:], name):
 		return heldGitHubToken, append(found, value)
@@ -70,25 +66,6 @@ func classify(name, value string) (holds string, found []string) {
 		return "", nil
 	}
 	return heldGitHubToken, found
-}
-
-// jsonTokens is each GitHub token, by format, in a string of v, a decoded
-// JSON value.
-func jsonTokens(v any) []string {
-	var found []string
-	switch v := v.(type) {
-	case string:
-		found = githubToken.FindAllString(v, -1)
-	case []any:
-		for _, e := range v {
-			found = append(found, jsonTokens(e)...)
-		}
-	case map[string]any:
-		for _, e := range v {
-			found = append(found, jsonTokens(e)...)
-		}
-	}
-	return found
 }
 
 // envFlag is one variable App mode names with what it holds: RENOVATE_TOKEN,

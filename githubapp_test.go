@@ -580,23 +580,14 @@ func appModeDaemon(t *testing.T, runner runCommand, handler http.HandlerFunc, op
 	return d
 }
 
-// TestRepoTimeoutFitsInTheTokensLife: the per-run cap ends well
-// before the hour its installation token lasts, so no run outlives its
-// token.
-func TestRepoTimeoutFitsInTheTokensLife(t *testing.T) {
-	if repoTimeout > installationTokenLife-2*time.Minute {
-		t.Errorf("repoTimeout = %s, want it at least 2m inside the token's %s", repoTimeout, installationTokenLife)
-	}
-}
-
 // TestAppPass_ARepositoryRunStopsAtItsCapOrTheDeadline: a repository's run
-// gets the shorter of its 15-minute cap and the time left before RUN_TIMEOUT.
+// gets the shorter of RUN_REPO_TIMEOUT and the time left before RUN_TIMEOUT.
 func TestAppPass_ARepositoryRunStopsAtItsCapOrTheDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		runTimeout, want time.Duration
 	}{
-		{"the repository's cap", time.Hour, repoTimeout},
+		{"the repository's cap", time.Hour, 20 * time.Minute},
 		{"the time RUN_TIMEOUT leaves", 10 * time.Minute, 10 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -604,7 +595,7 @@ func TestAppPass_ARepositoryRunStopsAtItsCapOrTheDeadline(t *testing.T) {
 			d := appModeDaemon(t, recordingRunner("true", nil), func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(w, http.StatusCreated, tokenBody())
 			})
-			d.timeout = tc.runTimeout
+			d.timeout, d.repoTimeout = tc.runTimeout, 20*time.Minute
 			var got time.Duration
 			d.runOnce = discovering(func(_ context.Context, timeout time.Duration, _ string, _ *launch, _ runCommand) runResult {
 				got = timeout
@@ -1408,10 +1399,10 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode reads the
+// TestRunDaemon_DatesTheDeadlineOneGapAfterTheStartupRunInAppMode reads the
 // page a real App-mode daemon serves after its startup run: the deadline sits
 // two intervals and one RUN_TIMEOUT after the run ended, as in token mode. Not parallel: it sets githubOptions and uses healthMarkerPath().
-func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testing.T) {
+func TestRunDaemon_DatesTheDeadlineOneGapAfterTheStartupRunInAppMode(t *testing.T) {
 	const (
 		interval   = time.Hour
 		runTimeout = 30 * time.Minute
@@ -1443,9 +1434,9 @@ func TestRunDaemon_DatesTheDeadlineOneLeaseAfterTheStartupRunInAppMode(t *testin
 			ended, _ = strconv.ParseFloat(v, 64)
 		}
 	}
-	lease := 2*interval + runTimeout
-	if got, want := sampleValue(t, body, metricsPrefix+"_run_deadline_timestamp_seconds"), ended+lease.Seconds(); got != want {
-		t.Errorf("run_deadline_timestamp_seconds = %.0f, want the run's end %.0f plus %s", got, ended, lease)
+	gap := 2 * (interval + runTimeout)
+	if got, want := sampleValue(t, body, metricsPrefix+"_run_deadline_timestamp_seconds"), ended+gap.Seconds(); got != want {
+		t.Errorf("run_deadline_timestamp_seconds = %.0f, want the run's end %.0f plus %s", got, ended, gap)
 	}
 	cancel()
 	awaitDaemonStopped(t, done)

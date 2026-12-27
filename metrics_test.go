@@ -445,6 +445,18 @@ func TestRunSetsEverySeriesToItsRecord(t *testing.T) {
 	}
 }
 
+// TestRunGap_CoversOneFailedRunBetweenTwoGoodOnes: the next run starts an
+// interval after the last one ended, so a failed and a good run that both take
+// all of RUN_TIMEOUT end within the gap.
+func TestRunGap_CoversOneFailedRunBetweenTwoGoodOnes(t *testing.T) {
+	if got := runGap(6*time.Hour, true, time.Hour); got != 14*time.Hour {
+		t.Errorf("runGap(6h, 1h) = %s, want 14h", got)
+	}
+	if got := runGap(6*time.Hour, false, time.Hour); got != 0 {
+		t.Errorf("runGap() in external mode = %s, want 0", got)
+	}
+}
+
 // TestRunDeadlineAtStart pins the deadline a fresh page serves: one gap after
 // the complete full run on record, or after the start when there is none or
 // the record shows a failure, and 0 with no gap (external mode).

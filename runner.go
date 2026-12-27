@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -81,6 +82,9 @@ func runRenovateOnce(ctx context.Context, timeout time.Duration, trig string, l 
 	switch {
 	case end.err != nil:
 		return runResult{err: end.err, outcome: runContained, exitCode: noExitCode}
+	case end.lost != nil:
+		logRunFailure(trig, durationMs, end.lost, noExitCode)
+		return runResult{err: end.lost, outcome: runFailed, exitCode: noExitCode}
 	case end.exit == nil:
 		logRunFailure(trig, durationMs, end.startErr, noExitCode)
 		return runResult{outcome: runStartFailed, exitCode: noExitCode}
@@ -134,6 +138,7 @@ func parseExit(text string) (*exitError, error) {
 type workerEnd struct {
 	exit     *exitError
 	startErr error
+	lost     error // the worker ended without done, and what the run left is gone
 	err      error
 	report   []byte
 	timedOut bool
@@ -143,8 +148,11 @@ type workerEnd struct {
 // l's environment and drs's working folder, and records Renovate's output in
 // out until the worker reports done. ctx's end stops the run (asWorker's
 // stop line). The worker must report done and exit 0 within workerGrace of
-// Renovate's exit or of ctx's end, and no process of its UID may then be
-// left (lingeringProcess); else the end's err says why.
+// Renovate's exit or of ctx's end. A worker that does not, which the run can
+// cause by killing it, is lost, and drs ends what is left itself (endLost). No
+// process of the UID may then be left (lingeringProcess); else the end's err
+// says why. The run's scratch is emptied last, so it takes no room until the
+// repository's next run.
 func superviseWorker(ctx context.Context, l *launch, argv []string, out io.Writer) workerEnd {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -172,22 +180,65 @@ func superviseWorker(ctx context.Context, l *launch, argv []string, out io.Write
 	go func() { _, _ = stop.Write(spec) }()
 
 	got, err := awaitWorker(ctx, cmd, report, out)
-	if err != nil {
-		return workerEnd{err: err}
-	}
 	switch {
+	case err != nil:
 	case got.err != nil:
-		return workerEnd{err: fmt.Errorf("%w: %w", errNotProvenGone, got.err)}
+		err = got.err
 	case !got.done || !cmd.ProcessState.Success():
-		return workerEnd{err: fmt.Errorf("%w: the worker ended without done (%s)", errNotProvenGone, cmd.ProcessState)}
+		err = fmt.Errorf("the worker ended without done (%s)", cmd.ProcessState)
+	}
+	if err != nil {
+		if endErr := endLost(l.cred.Uid, l.cred.Gid); endErr != nil {
+			return workerEnd{err: fmt.Errorf("%w: %w, after %w", errNotProvenGone, endErr, err)}
+		}
+		return workerEnd{lost: fmt.Errorf("the run's worker was lost, and drs ended what was left: %w", err)}
 	}
 	if pid, err := lingeringProcess(l.cred.Uid); err != nil || pid != 0 {
 		return workerEnd{err: fmt.Errorf("%w: process %d of UID %d is alive (%v)", errNotProvenGone, pid, l.cred.Uid, err)}
 	}
+	emptyScratch(l.cred.Uid, l.cred.Gid)
 	if got.exit == nil {
 		return workerEnd{startErr: errors.New("the worker did not start renovate; its own line says why")}
 	}
 	return workerEnd{exit: got.exit, report: got.report, timedOut: got.timedOut}
+}
+
+// endLost ends every process of uid from a child of its own (sweepOwn), again
+// and again for workerGrace at most, since what it ends can start others
+// meanwhile, and returns nil once none is left.
+func endLost(uid, gid uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), workerGrace)
+	defer cancel()
+	for {
+		cmd, _, err := asWorker(ctx, uid, gid, "sweep")
+		if err == nil {
+			cmd.Stderr = os.Stderr
+			err = cmd.Run()
+		}
+		pid, findErr := lingeringProcess(uid)
+		switch {
+		case findErr == nil && pid == 0:
+			return nil
+		case ctx.Err() != nil:
+			return fmt.Errorf("process %d of UID %d is alive (%w)", pid, uid, cmp.Or(findErr, err, ctx.Err()))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// emptyScratch empties the run/ folder of uid, whose processes are gone. What
+// it cannot remove the next run's worker tries again.
+func emptyScratch(uid, gid uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), workerGrace)
+	defer cancel()
+	cmd, _, err := asWorker(ctx, uid, gid, "clean", scratchDir)
+	if err == nil {
+		cmd.Stderr = os.Stderr
+		err = cmd.Run()
+	}
+	if err != nil {
+		slog.Warn("a run's scratch folder is not emptied; the repository's next run tries again", "uid", uid, "error", err)
+	}
 }
 
 // awaitWorker reads the worker's report into out until it ends and the
@@ -220,7 +271,7 @@ func awaitWorker(ctx context.Context, cmd *exec.Cmd, report *os.File, out io.Wri
 			if !got.read {
 				<-frames
 			}
-			return workerFrames{}, fmt.Errorf("%w: the worker did not end within %s of the run", errNotProvenGone, workerGrace)
+			return workerFrames{}, fmt.Errorf("the worker did not end within %s of the run", workerGrace)
 		}
 	}
 	return got, nil

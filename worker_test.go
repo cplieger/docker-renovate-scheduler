@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -313,8 +314,10 @@ func TestRunWorker_RefusesAnArgumentOrUID0(t *testing.T) {
 
 // TestRunRenovateOnce_EndsEveryProcessOfTheUID: with the real kill(-1), a
 // process of the worker's UID outside the run's own tree is gone too when the
-// run returns, and no process of the UID is left. Root only: it starts
-// processes under a UID of its own, which no other test or process uses.
+// run returns, and no process of the UID is left, whether the worker ends the
+// run or the run killed its worker and drs ends it (endLost). Root only: it
+// starts processes under a UID of its own, which no other test or process
+// uses.
 func TestRunRenovateOnce_EndsEveryProcessOfTheUID(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to run processes under a UID of its own")
@@ -331,26 +334,82 @@ func TestRunRenovateOnce_EndsEveryProcessOfTheUID(t *testing.T) {
 	if err := ensureRepoState(t.Context(), uid, uid, true); err != nil {
 		t.Fatal(err)
 	}
-	outsider := exec.Command("sleep", "30")
-	outsider.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid, Groups: []uint32{}}}
-	if err := outsider.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waited := make(chan struct{})
-	go func() { _ = outsider.Wait(); close(waited) }()
-	t.Cleanup(func() { _ = outsider.Process.Kill(); <-waited })
+	for _, tc := range []struct {
+		name, script string
+		want         runOutcome
+	}{
+		{"by its worker", `(sleep 30 &) ; setsid sleep 30 & exit 0`, runComplete},
+		{"after it killed its worker", `(sleep 30 &) ; setsid sleep 30 & kill -9 "$PPID"; sleep 30`, runFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outsider := exec.Command("sleep", "30")
+			outsider.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid, Groups: []uint32{}}}
+			if err := outsider.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waited := make(chan struct{})
+			go func() { _ = outsider.Wait(); close(waited) }()
+			t.Cleanup(func() { _ = outsider.Process.Kill(); <-waited })
 
-	l := &launch{cred: syscall.Credential{Uid: uid, Gid: uid, Groups: []uint32{}}}
-	script := `(sleep 30 &) ; setsid sleep 30 & exit 0`
-	if got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell(script)); got.outcome != runComplete {
-		t.Fatalf("runRenovateOnce() = %+v, want runComplete: kill(-1) and the reap left nothing", got)
+			l := &launch{cred: syscall.Credential{Uid: uid, Gid: uid, Groups: []uint32{}}}
+			if got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell(tc.script)); got.outcome != tc.want {
+				t.Fatalf("runRenovateOnce() = %+v, want outcome %v: kill(-1) left nothing", got, tc.want)
+			}
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Error("a process of the worker's UID outside its run outlived the run")
+			}
+			if pid, err := findLingering(uid); err != nil || pid != 0 {
+				t.Errorf("process %d of UID %d is alive after the run (%v)", pid, uid, err)
+			}
+		})
 	}
-	select {
-	case <-waited:
-	case <-time.After(5 * time.Second):
-		t.Error("a process of the worker's UID outside its run outlived the run")
+}
+
+// TestSweepOwn_RefusesAnArgumentAndRoot: the subcommand ends only its own
+// UID's processes, never root's.
+func TestSweepOwn_RefusesAnArgumentAndRoot(t *testing.T) {
+	uid, gid := testWorker(t)
+	code := func(uid, gid uint32, args ...string) int {
+		t.Helper()
+		cmd, _, err := asWorker(t.Context(), uid, gid, append([]string{"sweep"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = cmd.Run()
+		return cmd.ProcessState.ExitCode()
 	}
-	if pid, err := findLingering(uid); err != nil || pid != 0 {
-		t.Errorf("process %d of UID %d is alive after the run (%v)", pid, uid, err)
+	if got := code(uid, gid, "200778"); got != workerRefused {
+		t.Errorf("sweep with an argument exits %d, want %d", got, workerRefused)
+	}
+	if os.Geteuid() == 0 {
+		if got := code(0, 0); got != workerRefused {
+			t.Errorf("sweep as root exits %d, want %d", got, workerRefused)
+		}
+	}
+}
+
+// TestRunRenovateOnce_LeavesItsScratchEmpty: what a run wrote to TMPDIR takes
+// no room once it is over, and a link it put in the folder's place does not
+// keep the repository's next run from starting.
+func TestRunRenovateOnce_LeavesItsScratchEmpty(t *testing.T) {
+	l := testLaunch(t, launch{})
+	top := filepath.Join(repoStateRoot, strconv.Itoa(os.Getuid()))
+	if l.cred.Uid != uint32(os.Getuid()) {
+		top = filepath.Join(repoStateRoot, strconv.FormatUint(uint64(l.cred.Uid), 10))
+	}
+	scratch := filepath.Join(top, "run")
+	for _, script := range []string{
+		"mkdir -p " + scratch + "/a/b && echo x > " + scratch + "/a/b/f",
+		"rm -rf " + scratch + " && ln -s /nonexistent " + scratch,
+		"echo x > " + scratch + "/again",
+	} {
+		if got := runRenovateOnce(t.Context(), time.Minute, "test", l, shell(script)); got.outcome != runComplete {
+			t.Fatalf("a run of %q = %+v, want runComplete", script, got)
+		}
+		if entries, err := os.ReadDir(scratch); err == nil && len(entries) != 0 {
+			t.Errorf("after %q the scratch folder holds %v, want nothing", script, entries)
+		}
 	}
 }

@@ -394,7 +394,7 @@ func TestExecutor_CarriesRunFailureReason(t *testing.T) {
 	}{
 		{name: "nonzero_exit", outcome: runFailed, wantReason: ""},
 		{name: "start_failure", outcome: runStartFailed, wantReason: "failed: renovate could not be started (see the container log stream)"},
-		{name: "timeout", outcome: runTimedOut, wantReason: "failed: run exceeded the per-run cap (15m0s)"},
+		{name: "timeout", outcome: runTimedOut, wantReason: "failed: run exceeded RUN_REPO_TIMEOUT (15m0s)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -429,7 +429,7 @@ func TestExecutor_AppModeTimeoutNamesTheLimitThatFired(t *testing.T) {
 		runTimeout time.Duration
 		wantReason string
 	}{
-		{name: "the per-run cap", runTimeout: 2 * time.Hour, wantReason: "failed: run exceeded the per-run cap (15m0s)"},
+		{name: "RUN_REPO_TIMEOUT", runTimeout: 2 * time.Hour, wantReason: "failed: run exceeded RUN_REPO_TIMEOUT (15m0s)"},
 		{name: "RUN_TIMEOUT", runTimeout: 10 * time.Minute, wantReason: "failed: run exceeded RUN_TIMEOUT (10m0s)"},
 	}
 	for _, tt := range tests {
@@ -1419,12 +1419,13 @@ func TestExecutor_HaltsAdmissionAfterSurvivingGroup(t *testing.T) {
 
 // TestRunDaemon_LateContainmentLossAfterShutdownReturnsError: when shutdown
 // wins daemon.run's select while a run drains, and that run then kills its
-// worker, so its processes are not proven gone, daemon.run still returns an
+// worker and leaves a process drs cannot end, daemon.run still returns an
 // error matching errNotProvenGone, so the container restart ends every
 // process. In external mode the marker boots healthy, so BeginDrain flipping
 // it unhealthy is a deterministic post-select signal. Not parallel: it uses
 // the package-global healthMarkerPath().
 func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
+	unprovable(t)
 	runner, entered, release := workerKiller(t)
 	d, sock := newContainmentDaemon(t, runner)
 	cancel, runErr := startContainmentDaemon(t, d, sock, release)
@@ -1439,7 +1440,7 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 	}, "daemon did not set the health marker healthy on external-mode boot")
 
 	clientDone := make(chan int, 1)
-	go func() { clientDone <- runClient(sock, nil) }()
+	go func() { clientDone <- runClient(sock, []string{testRepo}) }()
 	entered() // the triggered run is executing
 
 	cancel() // ordinary shutdown wins the select while the run drains
@@ -1467,11 +1468,13 @@ func TestRunDaemon_LateContainmentLossAfterShutdownReturnsError(t *testing.T) {
 }
 
 // TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError: a run that
-// kills its own worker, with no SIGTERM anywhere, shuts the daemon down
+// kills its own worker and leaves a process drs cannot end, with no SIGTERM
+// anywhere, shuts the daemon down
 // through daemon.run's fatal branch with an error matching errNotProvenGone,
 // so main exits non-zero and the container restart ends every process. Not
 // parallel: it uses the package-global stateRoot.
 func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
+	unprovable(t)
 	runner, entered, release := workerKiller(t)
 	d, sock := newContainmentDaemon(t, runner)
 	_, runErr := startContainmentDaemon(t, d, sock, release)
@@ -1480,7 +1483,7 @@ func TestRunDaemon_ContainmentLossWhileRunningShutsDownWithError(t *testing.T) {
 	// so the client's connection lands in the listen backlog and is served
 	// whenever Serve begins.
 	clientDone := make(chan int, 1)
-	go func() { clientDone <- runClient(sock, nil) }()
+	go func() { clientDone <- runClient(sock, []string{testRepo}) }()
 	entered()
 	release()
 
@@ -1517,7 +1520,7 @@ func startContainmentDaemon(t *testing.T, d *daemon, sock string, release func()
 		t.Fatalf("ownersock.Listen(%q) = %v", sock, err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, lastRun{}) }()
+	go func() { done <- d.run(ctx, ln, sock, time.Hour, false, time.Time{}) }()
 	// A killed worker's report ends at its death, well inside workerGrace.
 	const stopBound = 30 * time.Second
 	var result error

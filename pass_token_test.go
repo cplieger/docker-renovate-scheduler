@@ -9,8 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/cplieger/forgeapi/v3"
 	"github.com/cplieger/go/scheduler/v3/trigger"
@@ -214,6 +217,54 @@ func TestTokenPass_KeepsTheStateOfARepositoryDiscoveryNoLongerLists(t *testing.T
 	if uid, ok := f.d.uids.lookup(0, "owner/unlisted"); !ok || uid != unlisted {
 		t.Errorf("owner/unlisted's UID = %d, %v; want %d kept", uid, ok, unlisted)
 	}
+}
+
+// TestPass_BeginsWithWhatTheLastOneHadNoTimeFor: a full pass the deadline
+// ends leaves the repositories it cut or never reached to the start of the
+// next full pass, so none waits for ever; a scoped pass in between changes
+// nothing, and a contained repository still runs last.
+func TestPass_BeginsWithWhatTheLastOneHadNoTimeFor(t *testing.T) {
+	useRoots(t)
+	synctest.Test(t, func(t *testing.T) {
+		d, _ := newBareDaemon(t, nil)
+		d.timeout = 35 * time.Minute
+		var order []string
+		took := 10 * time.Minute
+		d.runOnce = func(ctx context.Context, timeout time.Duration, _ string, l *launch, _ runCommand) runResult {
+			if l.report == discoveredFile {
+				return runResult{outcome: runComplete, report: []byte(`["o/a","o/b","o/c","o/d","o/e"]`)}
+			}
+			order = append(order, l.repos[0])
+			time.Sleep(min(took, timeout))
+			if timeout < took {
+				return runResult{outcome: runTimedOut, exitCode: noExitCode}
+			}
+			return runResult{outcome: runComplete}
+		}
+		pass := func(repos ...string) string {
+			order = nil
+			j := newJob("interval", repos, nil)
+			d.execute(t.Context(), t.Context().Done(), j)
+			<-j.Result()
+			return strings.Join(order, " ")
+		}
+		if got := pass(); got != "o/a o/b o/c o/d" {
+			t.Fatalf("the first pass ran %s, want o/a o/b o/c and o/d, which its deadline cut", got)
+		}
+		if got := pass("o/b"); got != "o/b" {
+			t.Fatalf("the scoped pass ran %s, want o/b", got)
+		}
+		if got := pass(); got != "o/d o/e o/a o/b" {
+			t.Errorf("the second pass ran %s, want o/d and o/e first, then o/a o/b", got)
+		}
+		took = time.Minute
+		if got := pass(); got != "o/b o/c o/a o/d o/e" {
+			t.Errorf("the third pass ran %s, want o/b, which was cut, and o/c first", got)
+		}
+		if got := pass(); got != "o/a o/b o/c o/d o/e" {
+			t.Errorf("after a pass that ended in time the next ran %s, want the usual order", got)
+		}
+	})
 }
 
 // TestPass_NamesEachSettingItReplacesOncePerPass: a pass warns once for each

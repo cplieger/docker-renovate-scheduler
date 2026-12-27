@@ -21,9 +21,9 @@ A full run first asks which repositories there are, then goes through them one a
 
 A run that names repositories skips the first step. [Security](hardening.md) explains why the repositories are kept apart and what stays shared.
 
-`RUN_TIMEOUT` is the time for the whole pass. Each single Renovate may take 15 minutes of it. When the time is up, the log names the repositories that are left. The next pass begins at the first one again, so raise `RUN_TIMEOUT` when this happens more than once. A repository whose processes the scheduler once could not end runs last from then on, until it ends complete.
+`RUN_TIMEOUT` is the time for the whole pass, and `RUN_REPO_TIMEOUT`, 15 minutes by default, the time for one repository. When the time for the pass is up, the log names the repositories that are left, and the next full pass begins with them. A repository whose processes the scheduler once could not end runs last from then on, until it ends complete.
 
-One failed repository does not stop the others. The pass takes the worst result of its repositories.
+One failed repository does not stop the others. The pass takes the worst result of its repositories. Only when GitHub refuses the token of two repositories in a row, or does not answer, does the pass end early.
 
 | Command | What it does |
 | --- | --- |
@@ -53,9 +53,9 @@ services:
     stop_grace_period: 16m  # one repository's 15 minutes, and the clean-up
 ```
 
-The container stops as soon as the repository is done, mostly long before that.
+The container stops as soon as the repository is done, mostly long before that. With a longer `RUN_REPO_TIMEOUT`, raise it too.
 
-When a run leaves a process behind that the scheduler cannot end, the scheduler logs `halting run admission` at ERROR, refuses further runs and exits with an error. This happens whatever the run's result. The container's restart then ends what was left.
+The scheduler ends every process a run leaves behind, also when the run stopped the helper that watches it. When one cannot be ended, the scheduler logs `halting run admission` at ERROR, refuses further runs and exits with an error. This happens whatever the run's result. The container's restart then ends what was left.
 
 ## Health
 
@@ -63,7 +63,7 @@ The scheduler keeps its health verdict in memory and writes a copy to the health
 
 With the built-in schedule, the container starts unhealthy and turns healthy after the first successful run. When the record on `/data` shows a successful run within the last interval, the startup run is skipped and the container starts healthy. A failed run makes it unhealthy, and the next good run makes it healthy again.
 
-A healthy verdict that no run has renewed within `2 x RUN_INTERVAL + RUN_TIMEOUT` also counts as unhealthy, so a stopped schedule shows as an unhealthy container instead of a quiet one. With the defaults that is 13 hours. The metrics page serves a deadline of the same length as `renovate_scheduler_run_deadline_timestamp_seconds`, counted from the last complete full run instead. So `RenovateNoRecentRun` also catches full runs that keep failing while good scoped runs keep the container healthy.
+A healthy verdict that no run has renewed within `2 x RUN_INTERVAL + RUN_TIMEOUT` also counts as unhealthy, so a stopped schedule shows as an unhealthy container instead of a quiet one. With the defaults that is 13 hours. The metrics page serves a deadline for the next complete full run as `renovate_scheduler_run_deadline_timestamp_seconds`, twice the sum of `RUN_INTERVAL` and `RUN_TIMEOUT` after the last one. So `RenovateNoRecentRun` also catches full runs that keep failing while good scoped runs keep the container healthy.
 
 With your own scheduler, the container starts healthy, because nothing has failed yet. Each run sets the verdict, and no deadline applies, so a container that waits a long time between runs stays healthy.
 

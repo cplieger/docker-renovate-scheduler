@@ -21,12 +21,6 @@ import (
 )
 
 const (
-	// repoTimeout caps each run of a pass, its discovery run's included,
-	// so one run cannot hold the rest of the pass until RUN_TIMEOUT. It stays
-	// well inside the hour GitHub documents for an installation token, so no
-	// run outlives its token (TestRepoTimeoutFitsInTheTokensLife).
-	repoTimeout = 15 * time.Minute
-	repoCap     = "the per-run cap"
 	// maxEntryBytes is the longest repositories entry one run can take:
 	// Linux holds each environment string, RENOVATE_REPOSITORIES=[<entry>]
 	// and its NUL, to MAX_ARG_STRLEN (128 KiB) and refuses a longer one with
@@ -66,6 +60,8 @@ type pass struct {
 	reason    string
 	errored   []erroredRepo
 	outages   []outage
+	unrun     []string // the repositories the deadline cut or left out
+	refused   int      // the repositories in a row whose token GitHub refused
 	exitCode  int
 	repos     int
 	complete  int
@@ -104,6 +100,9 @@ func (d *daemon) runPass(runCtx context.Context, shutdown <-chan struct{}, j *tr
 		p.runApp(ctx)
 	} else {
 		p.runToken(ctx)
+	}
+	if len(j.Payload.Repos) == 0 {
+		d.unrun = p.unrun
 	}
 	if !p.finished {
 		p.conclude(ctx)
@@ -383,17 +382,21 @@ type repoRun struct {
 // key is r's key in the UID table (uidRow.key): its ID in App mode, else its name.
 func (r repoRun) key() uidRow { return uidRow{ID: r.id, Name: r.e.name}.key() }
 
-// runRepositories runs each of entries once, in order, those of the contained
-// record last, until the job ends: a shutdown or the deadline (stop), a token
+// runRepositories runs each of entries once, in order, those the last full
+// pass had no time for first and those of the contained record last, until the job ends: a shutdown or the deadline (stop), a token
 // failure or a contained run.
 func (p *pass) runRepositories(ctx context.Context, entries []repoEntry, ids map[string]int64) {
 	runs := p.ordered(ctx, p.resolve(entries, ids))
+	if first := p.d.unrun; len(p.j.Payload.Repos) == 0 && len(first) > 0 {
+		late := func(r repoRun) int { return boolDigit(p.contained[r.uid] || !slices.Contains(first, r.e.name)) }
+		slices.SortStableFunc(runs, func(a, b repoRun) int { return cmp.Compare(late(a), late(b)) })
+	}
+	names := make([]string, 0, len(runs))
+	for _, r := range runs {
+		names = append(names, r.e.name)
+	}
 	for i, r := range runs {
-		left := make([]string, 0, len(runs)-i)
-		for _, r := range runs[i:] {
-			left = append(left, r.e.name)
-		}
-		if p.stop(ctx, "between repositories", left) || !p.runRepository(ctx, r, left) {
+		if p.stop(ctx, "between repositories", names[i:]) || !p.runRepository(ctx, r, names[i:]) {
 			return
 		}
 	}
@@ -476,7 +479,11 @@ func (p *pass) stop(ctx context.Context, at string, left []string) bool {
 	if ctx.Err() == nil {
 		return false
 	}
-	slog.Error("renovate pass ran out of time", "trigger", p.j.Trigger, "timeout", p.d.timeout, "repos_left", left)
+	slog.Error("renovate pass ran out of time", "trigger", p.j.Trigger, "timeout", p.d.timeout, "repos_left", left,
+		"fix", "the next full run begins with these; raise "+envRunTimeout+" when it happens again and again")
+	if p.unrun == nil {
+		p.unrun = left
+	}
 	p.end(resultTimedOut, noExitCode, failureReason(runTimedOut, envRunTimeout, p.d.timeout))
 	return true
 }
@@ -488,14 +495,14 @@ func isGone(err error) bool {
 	return ok && fe.Code == forgeapi.CodeGone
 }
 
-// runLimit is one run's timeout, repoTimeout or the time left before the
-// pass's deadline when that is shorter, with the limit and bound a timeout's
-// reason names.
+// runLimit is one run's timeout, RUN_REPO_TIMEOUT or the time left before
+// the pass's deadline when that is shorter, with the limit and bound a
+// timeout's reason names.
 func (p *pass) runLimit(ctx context.Context) (timeout time.Duration, limit string, bound time.Duration) {
-	if left := untilDeadline(ctx); left < repoTimeout {
+	if left := untilDeadline(ctx); left < p.d.repoTimeout {
 		return left, envRunTimeout, p.d.timeout
 	}
-	return repoTimeout, repoCap, repoTimeout
+	return p.d.repoTimeout, envRunRepoTimeout, p.d.repoTimeout
 }
 
 // repoNames are the repository names of entries.
@@ -539,8 +546,11 @@ func (p *pass) runRepository(ctx context.Context, r repoRun, left []string) bool
 	}
 	tok, ok := p.repoToken(ctx, r, left, started)
 	if !ok {
-		return false
+		// One refusal is that repository's, such as one the App just left; two
+		// in a row are the App's own.
+		return !p.finished && p.refused == 1
 	}
+	p.refused = 0
 	if p.stop(ctx, "repository start", left) {
 		tok.revoke(p.j.Trigger)
 		return false
@@ -557,6 +567,9 @@ func (p *pass) runRepository(ctx context.Context, r repoRun, left []string) bool
 		p.d.contain(p.j, p.start, res, p.counts())
 		p.finished = true
 		return false
+	}
+	if res.outcome == runTimedOut && limit == envRunTimeout {
+		p.unrun = left
 	}
 	if res.outcome == runRepositoryError {
 		p.errored = append(p.errored, erroredRepo{name: e.name, res: res})
@@ -577,6 +590,10 @@ func (p *pass) repoToken(ctx context.Context, r repoRun, left []string, started 
 	}
 	tok, failed, reason, ok := p.mint(ctx, runGrant(r.id))
 	if !ok && !p.finished {
+		p.refused++
+		if failed != resultTokenFailed {
+			p.refused = 2
+		}
 		p.done(r.e.name, failed, noExitCode, reason, time.Since(started))
 	}
 	return tok, ok

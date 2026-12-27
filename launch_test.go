@@ -291,7 +291,7 @@ var (
 	runtimeNames = []string{"BASH_ENV", "ENV", "LANG", "LC_ALL", "PATH"}
 	settingNames = []string{
 		"ALLOWED_HOSTS", "ALLOW_READABLE_APP_KEY", "GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY",
-		"GITHUB_APP_PRIVATE_KEY_FILE", "METRICS_LISTEN_ADDR", "RUN_INTERVAL", "RUN_KEEP_ENV", "RUN_TIMEOUT", "RUN_UID_RANGE",
+		"GITHUB_APP_PRIVATE_KEY_FILE", "METRICS_LISTEN_ADDR", "RUN_INTERVAL", "RUN_KEEP_ENV", "RUN_REPO_TIMEOUT", "RUN_TIMEOUT", "RUN_UID_RANGE",
 	}
 )
 
@@ -425,7 +425,6 @@ var flagCases = []struct{ env, holds string }{
 	{"RENOVATE_PACKAGES_PAT=" + testPAT, "a GitHub token"},
 	{"FINE_GRAINED=" + testFineGrained, "a GitHub token"},
 	{"INSTALLATION=" + testInstallationToken, "a GitHub token"},
-	{`RENOVATE_X={"a":["\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]}`, "a GitHub token"}, // gitleaks:allow (made-up token)
 	{"RENOVATE_REDIS_URL=redis://user:value-not-shown@redis.invalid", "a Redis URL and its login"},
 }
 

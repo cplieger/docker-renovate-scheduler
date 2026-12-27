@@ -40,10 +40,12 @@ func main() {
 		os.Exit(cleanOwnState(os.Args[2:]))
 	case "can":
 		os.Exit(canUse(os.Args[2:]))
+	case "sweep":
+		os.Exit(sweepOwn(os.Args[2:]))
 	case "worker":
 		os.Exit(runWorker(os.Args[2:]))
 	default:
-		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health, clean, can, worker")
+		slog.Error("unknown subcommand", "command", cmd, "valid", "daemon, run, health, clean, can, sweep, worker")
 		os.Exit(2)
 	}
 }

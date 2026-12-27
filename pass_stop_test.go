@@ -70,7 +70,7 @@ func TestAppPass_ADiscoveryRunsOwnFailureIsItsResult(t *testing.T) {
 		outcome              runOutcome
 		timeout              time.Duration
 	}{
-		{"timed out at its cap", resultTimedOut, "failed: run exceeded " + repoCap + " (15m0s)", runTimedOut, time.Hour},
+		{"timed out at its cap", resultTimedOut, "failed: run exceeded RUN_REPO_TIMEOUT (15m0s)", runTimedOut, time.Hour},
 		{"timed out at RUN_TIMEOUT", resultTimedOut, "failed: run exceeded RUN_TIMEOUT (10m0s)", runTimedOut, 10 * time.Minute},
 		{"not started", resultStartFailed, failureReason(runStartFailed, "", 0), runStartFailed, time.Hour},
 	} {

@@ -37,7 +37,7 @@ func TestRunDaemon_ConditionalStartupRun(t *testing.T) {
 		{"fresh success skips the startup run", "ok", time.Hour, false},
 		{"fresh failure fires the startup run", "failed", time.Hour, true},
 		{"stale success fires the startup run", "ok", 7 * time.Hour, true},
-		{"future-dated success skips the startup run", "ok", -time.Hour, false},
+		{"future-dated success fires the startup run", "ok", -time.Hour, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -208,51 +208,24 @@ func assertStartupRunSkipped(t *testing.T, rec *capture.Recorder, seedTime time.
 	if !ok || !lastSuccess.Equal(seedTime) {
 		t.Errorf("startup-skipped last_success = %v (found %t), want the record's own time %v", lastSuccess, ok, seedTime)
 	}
-	from, ok := timeAttr(skip, "counted_from")
-	if !ok {
-		t.Fatal("startup-skipped record carries no counted_from attribute")
-	}
-	if now := time.Now(); seedTime.After(now) {
-		// LastRun answers its read's own instant for a record dated in the
-		// future, and the schedule counts from that instant.
-		if from.After(now) || from.Before(now.Add(-time.Minute)) {
-			t.Errorf("startup-skipped counted_from = %v for a record dated %v, want the boot's read time", from, seedTime)
-		}
-		return
-	}
-	if !from.Equal(seedTime) {
-		t.Errorf("startup-skipped counted_from = %v, want the record time %v", from, seedTime)
-	}
 }
 
-// TestReadStamps_DatesAFutureRecordAtTheRead pins both stamps' rule for a
-// record dated after the boot (a clock that ran ahead, a restored volume):
-// the schedule and the completed record that seeds the last-success series
-// and the run deadline count from the read, and the record keeps its own
-// time for the log.
-func TestReadStamps_DatesAFutureRecordAtTheRead(t *testing.T) {
+// TestReadStamps_AFutureRecordIsNone: a record dated after the boot (a clock
+// that ran ahead, a restored volume) says nothing about when its run was, so
+// the startup run is due and no last success is served, on each boot alike.
+func TestReadStamps_AFutureRecordIsNone(t *testing.T) {
 	useRoots(t)
 	ahead := time.Now().Add(time.Hour).UTC()
 	seedStamp(t, stampPath(), ahead, "ok")
 	seedStamp(t, completedStampPath(), ahead, "ok")
-	before := time.Now()
-
-	last, boot, err := readStamps(t.Context(), newFSGate(), scheduler.NewStamp(stampPath()), scheduler.NewStamp(completedStampPath()))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	after := time.Now()
-	for name, at := range map[string]time.Time{"last.from": last.from, "boot.last.Time": boot.last.Time} {
-		if at.Before(before) || at.After(after) {
-			t.Errorf("%s = %v for a record dated %v, want the read's instant", name, at, ahead)
+	for range 2 {
+		last, boot, err := readStamps(t.Context(), newFSGate(), scheduler.NewStamp(stampPath()), scheduler.NewStamp(completedStampPath()))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !boot.known || !boot.last.OK {
-		t.Errorf("boot = %+v, want the good record known", boot)
-	}
-	if !last.recorded.Equal(ahead) {
-		t.Errorf("last.recorded = %v, want the record's own time %v", last.recorded, ahead)
+		if !last.IsZero() || boot.known {
+			t.Errorf("readStamps() = %v, %+v for records dated %v, want neither known", last, boot, ahead)
+		}
 	}
 }
 

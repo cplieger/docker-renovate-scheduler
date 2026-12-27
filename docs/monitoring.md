@@ -30,7 +30,7 @@ Every series starts with `renovate_scheduler_`. `scope` is `full` for a run over
 | `trigger_rejected_total` | counter | `reason` | Run requests refused, `full` for a full queue and `closing` during shutdown |
 | `condition` | gauge | `code`, `id` | 1 while something stands open that a run could use beyond its own repository. `data_reach_wide` names a file or folder others can reach: `app_key:file`, `data_dir:folder` for `/data`, `state_root:folder` for `/data/drs`. `github_token_in_run` names a variable in `RUN_KEEP_ENV` that holds a GitHub token, such as `env:gh_token`. Each also writes one warning at the start. The scheduler looks once, at the start, so restart it after a repair |
 | `info` | gauge | `mode`, `auth` | Always 1, with labels that name the scheduling mode (`built-in` or `external`) and the GitHub auth (`token` or `app`) |
-| `run_deadline_timestamp_seconds` | gauge | | Unix time by which the next complete full run is due: the last one on record on `/data`, or the start when there is none, plus twice `RUN_INTERVAL` and one `RUN_TIMEOUT`. Only a complete full run moves it, so failed, tolerated and scoped runs leave it where it was. 0 with `RUN_INTERVAL=off` |
+| `run_deadline_timestamp_seconds` | gauge | | Unix time by which the next complete full run is due: the last one on record on `/data`, or the start when there is none, plus twice the sum of `RUN_INTERVAL` and `RUN_TIMEOUT`, 14 hours at the defaults. Only a complete full run moves it, so failed, tolerated and scoped runs leave it where it was. 0 with `RUN_INTERVAL=off` |
 | `next_run_timestamp_seconds` | gauge | | Unix time the built-in schedule next starts a full run, one `RUN_INTERVAL` after the last scheduled run, and the start itself while a startup run is due. A triggered run does not move it. 0 while `RUN_INTERVAL` is off |
 | `build_info` | gauge | `version` | Always 1. `version` is the release the image was built from |
 
@@ -94,7 +94,7 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `renovate run skipped: github app token unavailable` | WARN, or ERROR once such failures have lasted 2h | `trigger`, `error`, `failing_for`. GitHub kept failing or did not answer the token request, see [Repository errors](#repository-errors) |
 | `forgeapi credential refresh` | INFO or WARN | `family`, `instance`, `state`, `status`, `failure`. One line per token request the scheduler sends, after its retries, with the final status, `0` when GitHub never answered. WARN when no token came of it, except a rate-limited request, which logs INFO. After a reinstall the line also carries `installation` (the old ID) and `found` (the new one) |
 | `forgeapi request` | WARN | `op`, `status`, `kind`, `attempt`, `error` and forgeapi's other request fields. One line per failed request to GitHub during a token request or installation lookup, each retry included. A request that succeeds logs below WARN |
-| `startup run skipped: the last scheduled run succeeded within the interval` | INFO | `last_success`, `counted_from`, `interval` |
+| `startup run skipped: the last scheduled run succeeded within the interval` | INFO | `last_success`, `interval` |
 | `renovate run starting` | INFO | `trigger`, `repos`, `timeout` |
 | `renovate run complete` | INFO | `trigger`, `duration_ms` |
 | `repository finished` | INFO | `trigger`, `repository`, `result`, `exit_code`, `duration_ms`. One line per repository |
@@ -102,7 +102,8 @@ These lines are for reading a run by hand. No alert rule reads them.
 | `discovery listed no repository` | WARN | `trigger`, `fix`. The run ends well with `result=discovery_empty` |
 | `discovery uses this filter; each repository's run gets one that names it alone` | INFO | `trigger`, `setting` |
 | `drs replaces this setting on the pass's runs` | WARN | `trigger`, `setting`. See [Renovate's own settings](configuration.md#renovates-own-settings) |
-| `renovate pass ran out of time` | ERROR | `trigger`, `timeout`, `repos_left`, the repositories that wait for the next run |
+| `renovate pass ran out of time` | ERROR | `trigger`, `timeout`, `repos_left`, the repositories the next full run begins with |
+| `a run's scratch folder is not emptied; the repository's next run tries again` | WARN | `uid`, `error` |
 | `repository state removed` | INFO | `trigger`, `repository`, `uid`. The App is no longer installed on that repository, so its folder went |
 | `repositories whose last run was contained run last` | INFO | `trigger`, `repositories`, how many |
 | `cannot record the complete run; after a restart the last-success metric starts from the last record the volume kept` | WARN | `path`, `error` |

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -21,7 +22,7 @@ const (
 	// access(2)'s W_OK and X_OK: making an entry in a folder takes both.
 	accessWrite, accessEnter = 2, 1
 
-	keyFix = "on the host, give the key file to root (chown root:root) and close it to everybody else (chmod 0400), then restart the container"
+	keyFix = "on the host, give the key file to root (chown root:root) and close it to everybody else (chmod 0400), or give the secret mode 0400 where Docker Swarm or Kubernetes mounts it, then restart the container"
 )
 
 // errKeyReadable is drs's refusal of an App key the code of every repository
@@ -29,20 +30,19 @@ const (
 var errKeyReadable = errors.New("the code a run starts can read the GitHub App's private key, which opens every repository of the installation")
 
 // checkKeyReach refuses app's key file when a run could open it, or warns
-// about it where ALLOW_READABLE_APP_KEY is true. Every run has the same
-// access to it: a UID no account names, and no group. So one try as w, the
-// discovery run's worker, answers for all, whatever grants the access: a
-// mode, an access-control list, or a folder above it.
-func checkKeyReach(ctx context.Context, app *appConfig, w worker, doors openDoors) error {
+// about it where ALLOW_READABLE_APP_KEY is true. A run has no user or group
+// but its own number of rng, so one try as the discovery run's worker answers
+// for all of them, whatever grants the access: a mode, an access-control
+// list, or a folder above it. The one grant it cannot see is a key that
+// belongs to a number of rng, which is refused as it stands.
+func checkKeyReach(ctx context.Context, app *appConfig, rng uidRange, doors openDoors) error {
 	if app == nil {
 		return nil
 	}
-	allowed, _, err := envx.BoolStrict(envx.K(envAllowReadableKey))
-	if err != nil {
-		slog.Error("setting refused", "error", err, "hint", "set it to true or false, or remove it")
-		return err
+	readable, err := workerCan(ctx, newWorker(rng.first), "read", app.keyFile)
+	if err == nil && !readable {
+		readable, err = heldBy(app.keyFile, rng)
 	}
-	readable, err := workerCan(ctx, w, "read", app.keyFile)
 	switch {
 	case err != nil:
 		slog.Error("github app key not checked", "path", app.keyFile, "error", err,
@@ -50,7 +50,7 @@ func checkKeyReach(ctx context.Context, app *appConfig, w worker, doors openDoor
 		return err
 	case !readable:
 		return nil
-	case allowed:
+	case envx.Bool(envx.K(envAllowReadableKey), false):
 		slog.Warn("every run can read the github app key", "path", app.keyFile, "setting", envAllowReadableKey, "fix", keyFix)
 		doors.add(health.DataReachWide().Name, idAppKey)
 		return nil
@@ -58,6 +58,16 @@ func checkKeyReach(ctx context.Context, app *appConfig, w worker, doors openDoor
 	slog.Error("github app key refused", "path", app.keyFile, "error", errKeyReadable,
 		"hint", keyFix+"; "+envAllowReadableKey+"=true starts drs all the same, with a warning")
 	return errKeyReadable
+}
+
+// heldBy reports whether path belongs to a user or group of rng.
+func heldBy(path string, rng uidRange) (bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && (rng.holds(int64(st.Uid)) || rng.holds(int64(st.Gid))), nil
 }
 
 // workerCan reports whether w can do what ("read" a file, "write" into a
@@ -89,7 +99,7 @@ func workerCan(ctx context.Context, w worker, what, path string) (bool, error) {
 
 // canUse is the can subcommand, which drs runs as a worker UID: exit code 0
 // when that UID can read the file or write into the folder args name,
-// workerCannot when it cannot. It refuses UID 0, whose answer says nothing
+// workerCannot when it is refused. It refuses UID 0, whose answer says nothing
 // about a run.
 func canUse(args []string) int {
 	if len(args) != 2 || os.Geteuid() == 0 {
@@ -109,8 +119,12 @@ func canUse(args []string) int {
 	default:
 		return workerRefused
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, fs.ErrPermission):
 		return workerCannot
 	}
-	return 0
+	slog.Error("cannot tell what this repository UID may do", "path", args[1], "error", err)
+	return 1
 }
