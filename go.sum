@@ -4,8 +4,8 @@ github.com/VictoriaMetrics/metricsql v0.87.6 h1:ntNG1DIPuodX4K/PA/fHHOW3ZyfIQBi/
 github.com/VictoriaMetrics/metricsql v0.87.6/go.mod h1:d4EisFO6ONP/HIGDYTAtwrejJBBeKGQYiRl095bS4QQ=
 github.com/cplieger/forgeapi/v3 v3.0.0-dev.110 h1:SajOmdYBmTazEQVuDXt/qHoPHYzq5iGOCFK861zgRWw=
 github.com/cplieger/forgeapi/v3 v3.0.0-dev.110/go.mod h1:orD7Dx2pzp3pGomY99kzeFUhtblBkJklhIbHmcRRlGY=
-github.com/cplieger/go/apptest v1.0.0-dev.27 h1:++0X+wOcD31GyDvijV2CVCrgh4xJFJ57hZfG8dCqdwY=
-github.com/cplieger/go/apptest v1.0.0-dev.27/go.mod h1:KkVUOocFNAgd3uFI6yV8gWGeINyGF4a/cgl3I+/mtPg=
+github.com/cplieger/go/apptest v1.0.0-dev.31 h1:H6P01IAeQtKoNBb/qH1gS9lQGlwvRAoonZ9L9mpg/0w=
+github.com/cplieger/go/apptest v1.0.0-dev.31/go.mod h1:gDrci1hSnbC569eISyGxL3CgZlyJhIErC3P+Ic6QMHA=
 github.com/cplieger/go/core v1.0.0-dev.12 h1:vSsO42kDDT5JrsWj6yZqOH1elr1hGpSSsBLWWUxHFic=
 github.com/cplieger/go/core v1.0.0-dev.12/go.mod h1:FnD53nYilmQUwmG0mqWiQi0Fbo7jGRWtFO6noBApFlQ=
 github.com/cplieger/go/envx/v3 v3.0.0-dev.24 h1:NJQsluV1ngrQX8AXWvOioPoKsqVvOuqEK08dkzXqutk=
@@ -14,8 +14,8 @@ github.com/cplieger/go/errcode v1.0.0-dev.9 h1:EiWsHdI7gobSlYHJZiY8zWpR83GqfjLBA
 github.com/cplieger/go/errcode v1.0.0-dev.9/go.mod h1:ZRlFEtYmWNmee3TuFi5kHL2FIc/gqmVW43OiF6XnMsA=
 github.com/cplieger/go/filesafe v1.3.0-dev.24 h1:qiLaMtOEIRH8B8nMfAdP8a728VY8QZj2c7dqQQExezU=
 github.com/cplieger/go/filesafe v1.3.0-dev.24/go.mod h1:mBUmKnS8ppoHjE3nfEz2GW7AGfbzG0j9dombWfLbaZU=
-github.com/cplieger/go/health/v2 v2.1.0-dev.17 h1:j+AC1HraIrXIG6ynshWO/661isXtNhAYqibMiFqLyAw=
-github.com/cplieger/go/health/v2 v2.1.0-dev.17/go.mod h1:WF3IzCD7eoeQhP68uocJZxLpbTZvmNyK6rR8QPLHCLg=
+github.com/cplieger/go/health/v2 v2.1.0-dev.19 h1:lLBPjt0HDiuk9teDiGZl4Pk025lavITCiiyc+PLJri4=
+github.com/cplieger/go/health/v2 v2.1.0-dev.19/go.mod h1:+bLmDExfVXiVWZgu4uoNivKxvOCyUnSuBlNeYXJdQPA=
 github.com/cplieger/go/httpcache v1.2.0-dev.20 h1:o3x+GmxCb4htbUMBR2WqEAqjWbCzmHS1nAHHa2fKhuI=
 github.com/cplieger/go/httpcache v1.2.0-dev.20/go.mod h1:w6hLMCqlTO9Uokjr5jRJ3+IwaIfP6T439W5OVju85P8=
 github.com/cplieger/go/httpclient/v2 v2.0.0-dev.28 h1:vRyVNG8UUkWuEVFIcom1AU0uUyoucUXNZxFWQcs9hOc=
