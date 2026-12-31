@@ -1,28 +1,29 @@
+# Renovate's own image with run.sh. See the README beside it for the steps.
 services:
   renovate:
-    image: docker.io/renovate/renovate:45.56.4@sha256:0e9dfdb02801fad78ece5428d79473af4e816fa5c5c3efff22edd5a0a2d45564
+    image: docker.io/renovate/renovate:45
     container_name: renovate
     restart: unless-stopped
     init: true
-    ipc: none
     # The container waits. Your scheduler starts a pass: docker exec renovate sh /script/run.sh
     entrypoint: ["sleep", "infinity"]
+    # The script starts as root and gives each repository's run a user of its own.
     user: "0:0"
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 3g
-    pids_limit: 512
     environment:
-      # Installed once in a new container, with Renovate's own install-tool. Name what your repositories need.
+      # Installed once in a new container. Name what your repositories need, and raise the versions yourself.
       TOOLS: "golang=1.27.5 node=26.15.1"
-      RUN_LOG: "/proc/1/fd/1"
+      RUN_LOG: "/proc/1/fd/1"  # docker logs shows what a run does
       GITHUB_APP_ID: "123456"
       GITHUB_APP_INSTALLATION_ID: "12345678"
       RENOVATE_PLATFORM: "github"
+      # Keep the clones and what was looked up. Without the second line the cache grows without an end.
+      RENOVATE_PERSIST_REPO_DATA: "true"
+      RENOVATE_X_SQLITE_PACKAGE_CACHE: "true"
+      RENOVATE_REPOSITORY_CACHE: "enabled"
     volumes:
-      # Empty at first, owned by root.
-      - ./data:/data
-      - ./run.sh:/script/run.sh:ro
-      # Owned by root, mode 0400.
-      - ./private-key.pem:/run/secrets/renovate-github-app.pem:ro
+      - "./data:/data"  # empty at first, owned by root
+      - "./run.sh:/script/run.sh:ro"
+      - "./private-key.pem:/run/secrets/renovate-github-app.pem:ro"  # owned by root, mode 0400
