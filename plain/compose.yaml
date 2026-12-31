@@ -1,7 +1,7 @@
 # Renovate's own image with run.sh. See the README beside it for the steps.
 services:
   renovate:
-    image: docker.io/renovate/renovate:45
+    image: docker.io/renovate/renovate:45@sha256:a075d180705c51b22fdb49b938c7b5fb2736b7464a6a59a8df3f7ca5c6fc9187
     container_name: renovate
     restart: unless-stopped
     init: true
