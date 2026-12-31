@@ -21,9 +21,9 @@ require (
 	github.com/VictoriaMetrics/metrics v1.45.1 // indirect
 	github.com/VictoriaMetrics/metricsql v0.87.6 // indirect
 	github.com/cplieger/go/core v1.0.0-dev.15 // indirect
-	github.com/cplieger/go/errcode v1.0.0-dev.9 // indirect
+	github.com/cplieger/go/errcode v1.0.0-dev.10 // indirect
 	github.com/cplieger/go/httpcache v1.2.0-dev.20 // indirect
-	github.com/cplieger/go/jsonx/v2 v2.0.0-dev.2 // indirect
+	github.com/cplieger/go/jsonx/v2 v2.0.0-dev.3 // indirect
 	github.com/cplieger/go/pathinside v1.2.0-dev.4 // indirect
 	github.com/cplieger/go/proxyrule v1.0.0-dev.5 // indirect
 	github.com/cplieger/go/sealed/v2 v2.0.0-dev.22 // indirect
